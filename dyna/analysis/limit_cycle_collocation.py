@@ -27,6 +27,7 @@ import jax
 import jax.numpy as jnp
 from numpy.polynomial import polynomial as P
 from numpy.polynomial.legendre import leggauss
+from typing import Callable
 
 jax.config.update("jax_enable_x64", True)
 
@@ -42,6 +43,7 @@ def collocation_matrices(m):
       w     : (m+1,)   w[k]   = int_0^1 l_k(s) ds  (quadrature weights)
     """
     nodes = np.arange(m + 1) / m
+    # Gauss points (roots of legendre poly)
     x, _ = leggauss(m)
     gauss = 0.5 * (x + 1.0)     # Interval [0, 1]
     D = np.zeros((m, m + 1))
@@ -49,13 +51,14 @@ def collocation_matrices(m):
     for k in range(m + 1):
         # k != other index
         others = np.delete(nodes, k)
-        # numerator of legendre polynomial (product of roots)
+        # Lagrange polynomial (product of roots)/(product of the differences) 
         coef = P.polyfromroots(others)
-        # Denominator (product of the differences) (it then gets rescaled)
         coef = coef / np.prod(nodes[k] - others)
+        # Matrix of the coefficients of the derivatives of the Lagrange poly
         D[:, k] = P.polyval(gauss, P.polyder(coef))
         # Quadratures coefficients for the mesh (equispaced)
         # TODO: use the barycentric formulas for l_k and l_k′, which are stable for any node set
+        # For now this is good because we are in [0, 1]
         w[k] = P.polyval(1.0, P.polyint(coef)) - P.polyval(0.0, P.polyint(coef))
     return gauss, D, w, nodes
 
@@ -136,35 +139,56 @@ class LimitCycleCollocation:
         return r, J
 
     # ----- initial guess helpers ----------------------------------------
-    def guess_from_function(self, u, T):
+    def guess_from_function(self, u: Callable, T):
         """u: callable tau-array(N,m+1) -> states (N,m+1,n)."""
         U = jnp.asarray(u(self.tau))
         return self.pack(U, T)
 
     # TODO: should use integrator step from integrators
     def guess_from_integration(self, u0, T, steps_per_interval=200):
-        """Integrate du/dt=f(u) from u0 over time T (RK4) and sample at mesh."""
+        """Integrate du/dt=f(u) from u0 over time T (RK4), estimate the period
+        from the first return to u0, and sample the trajectory at the mesh points.
+        T should cover (a bit more than) one period."""
         f = self.f
-        flat_tau = np.unique(np.round(self.tau.ravel(), 14))
-        dt_total = jnp.asarray(np.diff(np.concatenate([[0.0], flat_tau])) * T)
+        n_steps = steps_per_interval * self.N      # uniform time grid, independent of the mesh
+        dt = T / n_steps
 
-        def rk4(u, dt):
-            def step(u, _):
-                dts = dt / steps_per_interval
-                k1 = f(u); k2 = f(u + 0.5 * dts * k1)
-                k3 = f(u + 0.5 * dts * k2); k4 = f(u + dts * k3)
-                return u + dts / 6 * (k1 + 2 * k2 + 2 * k3 + k4), None
-            u, _ = jax.lax.scan(step, u, None, length=steps_per_interval)
+        def step(u, _):
+            k1 = f(u); k2 = f(u + 0.5 * dt * k1)
+            k3 = f(u + 0.5 * dt * k2); k4 = f(u + dt * k3)
+            u = u + dt / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
             return u, u
 
-        _, traj = jax.lax.scan(rk4, jnp.asarray(u0, dtype=float), dt_total)
-        lookup = {round(t, 12): i for i, t in enumerate(flat_tau)}
-        idx = np.vectorize(lambda t: lookup[round(t, 12)])(self.tau)
-        U = traj[idx]
+        u0 = jnp.asarray(u0, dtype=float)
+        _, traj = jax.lax.scan(step, u0, None, length=n_steps)
+        traj = jnp.concatenate([u0[None], traj])   # (n_steps+1, n)
+        ts = jnp.linspace(0.0, T, n_steps + 1)
+
+        # period estimate: return to the start point = deepest local minimum of
+        # |u(t)-u0| after the trajectory has left it
+        d = np.asarray(jnp.linalg.norm(traj - u0, axis=1))
+        left = np.argmax(d > 0.5 * d.max())
+        minima = np.where((d[1:-1] < d[:-2]) & (d[1:-1] <= d[2:]))[0] + 1
+        minima = minima[minima > left]
+        if len(minima):
+            k = minima[np.argmin(d[minima])]
+            if d[k] > 0.3 * d.max():
+                print("Warning: weak return to u0; the period estimate may be wrong")
+            den = d[k - 1] - 2 * d[k] + d[k + 1]
+            shift = 0.5 * (d[k - 1] - d[k + 1]) / den if den != 0 else 0.0
+            T_est = float((k + shift) * dt)        # parabolic refinement of the minimum
+        else:
+            print("Warning: no return to u0 within T; using T as the period")
+            T_est = float(T)
+
+        # sample the trajectory at the mesh points tau * T_est
+        times = jnp.asarray(self.tau) * T_est
+        U = jnp.stack([jnp.interp(times, ts, traj[:, i])
+                       for i in range(traj.shape[1])], axis=-1)
         # force exact periodic closure of the guess
         U = U.at[-1, -1].set(U[0, 0])
-        return self.pack(U, T)
-
+        return self.pack(U, T_est)
+    
     # ----- Newton --------------------------------------------------------
     # TODO: should be function from analysis/other module
     def solve(self, z0, tol=1e-6, maxit=50, verbose=True, update_phase_ref=False):
@@ -225,7 +249,7 @@ class LimitCycleCollocation:
 
         x = jnp.concatenate([u0, jnp.eye(n).ravel()])
         K = 2000
-        dt = 1.0 / K
+        dt = 3.0 / K
 
         def step(x, _):
             k1 = rhs(x); k2 = rhs(x + 0.5 * dt * k1)
@@ -240,51 +264,36 @@ class LimitCycleCollocation:
 # Demo
 # --------------------------------------------------------------------------
 if __name__ == "__main__":
-    from dyna.flows import hodgkin_huxley, van_der_pol, hopf
-    mu = 1.0
+    import os
+    import matplotlib.pyplot as plt
+    from dyna.flows import hodgkin_huxley
 
-    lc = LimitCycleCollocation(lambda u: hodgkin_huxley(u, I_ext=15), n=4, N=50, m=4)
+    savedir = os.getcwd() + "/results"
 
-    # crude guess: circle of radius 2, period 2*pi, refined by integration
-    """    z0 = lc.guess_from_function(
-        lambda tau: jnp.stack([2 * jnp.cos(2 * jnp.pi * tau),
-                               -2 * jnp.sin(2 * jnp.pi * tau)], axis=-1),
-        T=6.5)
-    print("Van der Pol, mu =", mu)"""
+    N = 250
+    m = 3
 
-    z0_hh = lc.guess_from_integration(u0=jnp.stack([-74, 0.03, 0.125, 0.68]), T=0.012, steps_per_interval=200)
-    print(z0_hh.shape, z0_hh)
+    steps = 200
+    lc = LimitCycleCollocation(lambda u: hodgkin_huxley(u, I_ext=25), n=4, N=N, m=m)
 
-    z = lc.solve(z0_hh, tol=1e-6)
+    z0_hh = lc.guess_from_integration(u0=jnp.stack([-74, 0, 0.5, 0.8]), T=0.5, steps_per_interval=steps)
+    U_guess, _ = lc.solution(z0_hh)
+    
+    plt.plot(U_guess[:, :, 0].flatten())
+    plt.xlabel("x"); plt.ylabel("y")
+    plt.show()
+
+    z = lc.solve(z0_hh, tol=0.1*((1/N)**(2.0*m)))
     U, T = lc.solution(z)
-    print(f"\nPeriod T = {T:.10f}   (literature: 6.6632868593 for mu=1)")
+
+    print(f"\nPeriod T = {T:.10f}")
     print("Floquet multipliers:", lc.floquet_multipliers(z),
           " (one multiplier = 1, the other inside unit circle -> stable)")
 
-    # Hopf normal form: r' = r(1 - r^2), theta' = 1  -> circle r=1, T = 2 pi
-    def hopf(u):
-        x, y = u
-        r2 = x * x + y * y
-        return jnp.array([x * (1 - r2) - y, y * (1 - r2) + x])
-
-    lc2 = LimitCycleCollocation(hopf, n=2, N=10, m=3)
-    z0 = lc2.guess_from_function(
-        lambda tau: jnp.stack([1.5 * jnp.cos(2 * jnp.pi * tau),
-                               1.5 * jnp.sin(2 * jnp.pi * tau)], axis=-1), T=5.5)
-    print("\nHopf normal form")
-    z = lc2.solve(z0)
-    U, T = lc2.solution(z)
-    print(f"T = {T:.12f}  (exact 2*pi = {2*np.pi:.12f})")
-    print("max | |u|-1 | =", np.abs(np.linalg.norm(U, axis=-1) - 1).max())
-
-    try:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-        z = lc.solve(z0=z0_hh, tol=1e-8, verbose=False)
-        _, u = lc.evaluate(z)
-        plt.plot(u[:, 0], u[:, 1]); plt.xlabel("x"); plt.ylabel("y")
-        plt.title("Limit cycle"); plt.savefig("limit_cycle.png", dpi=120)
-        print("saved limit_cycle.png")
-    except ImportError:
-        pass
+    #z = lc.solve(z0=z0_hh, tol=1e-8, verbose=False)
+    _, u = lc.evaluate(z)
+    x = np.linspace(0, T, u.shape[0])
+    plt.plot(x, u[:, 0]); plt.xlabel("time [s]", fontsize=32); plt.ylabel("Membrane potential [mV]", fontsize=32)
+    plt.tick_params(axis='both', which='both', labelsize=24)
+    plt.title("Limit cycle", fontsize=32); plt.show() #plt.savefig(savedir + "limit_cycle.png", dpi=720)
+    print("saved limit_cycle.png")

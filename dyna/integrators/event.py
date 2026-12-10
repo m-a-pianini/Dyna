@@ -181,7 +181,7 @@ def integrate_hybrid(
 
         t_stop = float(seg_ts[-1])
         y_stop = seg_ys[-1]
-
+        # TODO:
         # Did this segment end because of the event, or because it simply
         # reached t1 first? `event_mask` is the documented diffrax signal;
         # `t_stop < t1` is a version-agnostic fallback if that attribute
@@ -208,6 +208,7 @@ def integrate_hybrid(
         )
         y_jumped = jnp.asarray(jump_fn(jump_times, jnp.asarray(y_stop), args))
         event_times.append(t_stop)
+        # TODO: This is probably wrong
         # Replace the pre-jump endpoint instead of adding a second sample at
         # the same time. The event time remains available separately.
         ys_chunks[-1] = ys_chunks[-1].at[-1].set(y_jumped)

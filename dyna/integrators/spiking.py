@@ -17,6 +17,7 @@ def make_threshold_condition(
 ) -> CondFn:
     """Return the first threshold condition across the selected voltages."""
     voltage_indices_arr = jnp.asarray(voltage_indices)
+    # TODO: assert shape compatibility?
     threshold_arr = jnp.broadcast_to(jnp.asarray(threshold, dtype=jnp.float64), voltage_indices_arr.shape)
 
     def cond_fn(t, y, args, **kwargs):

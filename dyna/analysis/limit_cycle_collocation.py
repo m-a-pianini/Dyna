@@ -283,10 +283,11 @@ if __name__ == "__main__":
     plt.xlabel("x"); plt.ylabel("y")
     plt.show()
 
-    z = lc.solve(z0_hh, tol=0.1*((1/N)**(2.0*m)))
+    tolext = (1/N)**(2.0*m)
+    z = lc.solve(z0_hh, tol=1e-10)
     U, T = lc.solution(z)
 
-    print(f"\nPeriod T = {T:.10f}")
+    print(f"\nPeriod T = {T:.12f} +- {tolext:.10e}")
     print("Floquet multipliers:", lc.floquet_multipliers(z),
           " (one multiplier = 1, the other inside unit circle -> stable)")
 

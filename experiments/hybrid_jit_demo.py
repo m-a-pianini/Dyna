@@ -63,6 +63,7 @@ THRESHOLD, V_RESET = 1.0, 0.0
 # ---------------------------------------------------------------------
 # 1) spiking_integrator_jit matches the eager spiking_integrator exactly
 # ---------------------------------------------------------------------
+# TODO: comment what I am printing
 sol_eager = spiking_integrator(net, VOLTAGE_IDX, THRESHOLD, V_RESET,
                                 y0, net.default_params, T0, T1, DT0, update_synapses=True)
 n_eager = len(sol_eager.event_times)

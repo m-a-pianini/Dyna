@@ -2,7 +2,7 @@ from dyna.dynsys import VarSpec, DynamicalSystem, connect
 from dyna.integrators import make_threshold_condition
 
 
-def izhikevich_neuron(name="", suffix="", a=None, b=None, t_1=None, I_1=None, pars=None, ext_current_fn=None):
+def izhikevich_neuron(name="", suffix="", ext_current_fn=None, synapse_fn=None, pars=None):
     name = name or "izhikevich_neuron"
     name += suffix
 
@@ -13,16 +13,22 @@ def izhikevich_neuron(name="", suffix="", a=None, b=None, t_1=None, I_1=None, pa
         def Iext(x, u, p, t):
             return 0
 
+    if synapse_fn is not None:
+        def syn_fn(x, u, p: dict, t):
+            return synapse_fn(x, u, p, t)
+    else:
+        def syn_fn(x, u, p: dict, t):
+            return 0
+            
     def func(x, u, p: dict, t):
         V, U  = x[0], x[1]
-        dV = 0.04*(V**2) + 5*V - U + 140 + jnp.sum(u, axis=0) + Iext(x, u, p, t)
+        dV = 0.04*(V**2) + 5*V - U + 140 + syn_fn(x, u, p, t) + Iext(x, u, p, t)
         dU = p["a"]*(p["b"]*V - U)
         return jnp.stack([dV, dU])
 
-    pars = pars or {"a": a, "b": b, "t_1": t_1, "I_1": I_1}
     return DynamicalSystem(name=name, state_vars=[VarSpec("V"), VarSpec("U")],
                            fn=func,
-                           input_vars=[VarSpec("I_app"), VarSpec("I_syn")], outputs=["V"],
+                           input_vars=[VarSpec("V_pre")], outputs=["V"],
                            params=pars, domain="continuous")
 
 def izhikevich_threshold(voltage_indices, threshold=30.0):
@@ -50,10 +56,8 @@ def izhikevich_spike(voltage_indices, aux_indices, v_reset, aux_inc, threshold=3
             margins == jnp.min(margins),
         )
         y = y.at[voltage_indices_arr].set(jnp.where(spiked, v_reset_arr, v))
-        du = jnp.zeros_like(y)
-        du = du.at[aux_indices_arr].set(aux_inc_arr)
+        y = y.at[aux_indices_arr].add(jnp.where(spiked, aux_inc_arr, 0.0))
         # NOTE: increment of u before or after the synapse update?
-        y = y + du
         if synapse_step_fn is not None:
             y = synapse_step_fn(ts, y, args)
         return y
@@ -65,12 +69,26 @@ if __name__ == "__main__":
     import diffrax as dfx
     import matplotlib.pyplot as plt
     from dyna.integrators import integrate_traj_hybrid_jit
-    
+
+
+    BASE_NAME = "izh_neu"
+
+    # TEST 1: Single izhikevich neuron
     def Iext(x, u, p: dict, t):
         Iout = jnp.where(t > p["t_1"], p["I_1"], 0.0)
         return Iout
 
-    iz_neu = izhikevich_neuron(a=0.02, b=0.2, t_1=5.0, I_1=10.0, ext_current_fn=Iext)
+    # TODO: for a big network I need big dict
+    # Not ideal
+    # Better solution (until proven otherwise): dictionary has a weight array (check ordering of the connections)
+    def synapse(x, u, p, t):
+        V = x[0]
+        V_pre = u[0]
+        Isyn = p["w"]*(-V) / (1 + jnp.exp(-V_pre/p["k_pre"]))
+        return Isyn
+
+    pars = {"a": 0.02, "b": 0.2, "t_1": 5.0, "I_1": 10.0, "w": 1, "k_pre": 1}
+    iz_neu = izhikevich_neuron(name=BASE_NAME, suffix="_1", pars=pars, ext_current_fn=Iext)
 
     print("State variables: ", iz_neu.state_vars)
     print("Input variables: ", iz_neu.input_vars)
@@ -86,9 +104,39 @@ if __name__ == "__main__":
     y0=jnp.array([-80, -10.0]),
     args=None,
     t0=0,
-    t1=355,
+    t1=1255,
     n_intervals=150000)
 
     plt.plot(ts, ys.transpose()[0])
     plt.plot(ts, ys.transpose()[1])
+    plt.show()
+
+    # TEST 2: network of izhikevich
+    # BE CAREFUL! A NEW SET OF PARAMS IS NECESSARY
+
+    pars2 = {"a": 0.02, "b": 0.2, "t_1": 0.0, "I_1": 0.0, "w": 1, "k_pre": 1}
+    iz_neu2 = izhikevich_neuron(name=BASE_NAME, suffix="_2", ext_current_fn=None, synapse_fn=synapse, pars=pars2)
+
+    connectome = [(iz_neu.name, iz_neu.outputs[0], iz_neu2.name, iz_neu2.input_vars[0].name),
+                  (iz_neu2.name, iz_neu2.outputs[0], iz_neu.name, iz_neu.input_vars[0].name)]
+
+    network = connect([iz_neu, iz_neu2], connectome, "izh_network")
+    print(network.state_vars, network.input_vars or "\nNone",
+          network.default_params)
+
+    # Threshold and jump conditions for the newtork
+    net_cond_fn = izhikevich_threshold([0, 2])
+    net_jump_fn = izhikevich_spike([0, 2], [1, 3], -50.0, 2.0)
+
+    ys, ts, n_events, event_times, _, _ = integrate_traj_hybrid_jit(network, net_cond_fn, net_jump_fn,
+    y0=jnp.array([-80, -10.0, -80, -10.0]),
+    args=None,
+    t0=0,
+    t1=655,
+    n_intervals=150000)
+
+    plt.plot(ts, ys.transpose()[0])
+    plt.plot(ts, ys.transpose()[1])
+    plt.plot(ts, ys.transpose()[2])
+    plt.plot(ts, ys.transpose()[3])
     plt.show()

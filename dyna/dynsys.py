@@ -509,6 +509,7 @@ def build_graph(subsystems: Sequence[DynamicalSystem] | Sequence[str],
         vertex_of[name] = v
     g.vertex_properties["system_name"] = name_prop
 
+    # Property that holds the links as a lsit of tuple (src, dest)
     mapping_prop = g.new_edge_property("object")
     for (src_name, src_var, dst_name, dst_var) in edges:
         if src_name not in vertex_of:
@@ -517,14 +518,15 @@ def build_graph(subsystems: Sequence[DynamicalSystem] | Sequence[str],
             raise ValueError(f"unknown destination system '{dst_name}' in edge list")
         e = g.add_edge(vertex_of[src_name], vertex_of[dst_name])
 
+        # Create new link if the edge property was empty
         current = mapping_prop[e]
         if current is None:
-                mapping_prop[e] = [(src_var, dst_var)]
+            mapping_prop[e] = [(src_var, dst_var)]
+        # Add the link to the list property 
         elif isinstance(current, list):
             mapping_prop[e] = current + [(src_var, dst_var)]
         else:
             raise TypeError(f"Edge property has an unexpected type: {type(current)}")
-            mapping_prop[e] = [current, (src_var, dst_var)]
 
     g.edge_properties["mapping"] = mapping_prop
     return g

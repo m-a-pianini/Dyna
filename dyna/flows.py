@@ -32,7 +32,7 @@ def hamiltonian_flow(H):
 
     return flow
 
-def ichikievich(t, z, params):
+def izhikievich(t, z, params):
 
     a = params.get('a', 1.0)
     b = params.get('b', 0.25)

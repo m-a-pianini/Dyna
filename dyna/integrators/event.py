@@ -79,7 +79,7 @@ __all__ = [
     "spiking_integrator_jit",
 ]
 
-DEFAULT_ROOT_FINDER = optx.Newton(rtol=1e-5, atol=1e-5, norm=optx.rms_norm, cauchy_termination=False)
+DEFAULT_ROOT_FINDER = optx.Newton(rtol=1e-3, atol=1e-5, norm=optx.rms_norm, cauchy_termination=False)
 
 FlowFn = Callable[[Any, jnp.ndarray, Any], jnp.ndarray]   # (t, y, args) -> dy
 CondFn = Callable[..., Any]                               # (t, y, args, **kwargs) -> scalar
@@ -424,5 +424,3 @@ def integrate_hybrid_jit(
         cond, body, (t0, y0, 0, event_times0, event_states0)
     )
     return t_final, y_final, event_times, event_states, n_events
-
-

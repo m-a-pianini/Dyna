@@ -939,7 +939,7 @@ def connect(subsystems: Sequence[DynamicalSystem], edges: Sequence[Edge],
     return CompositeSystem(name, subsystems, g)
 
 
-def merge(*subsystems: DynamicalSystem, name: str = "merged") -> CompositeSystem:
+def merge(subsystems: Sequence[DynamicalSystem], name: str = "merged") -> CompositeSystem:
     """
     Block-diagonal composition: concatenate every state/input/param, with NO
     coupling between subsystems -- each keeps evolving under its own,

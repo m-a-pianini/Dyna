@@ -1,5 +1,44 @@
-from dyna.dynsys import VarSpec, DynamicalSystem, connect
+from dyna.dynsys import VarSpec, DynamicalSystem, connect, merge
 from dyna.integrators import make_threshold_condition
+
+
+def ullah_astrocyte(name="", suffix="", pars=None, Jglu_fn=None):
+    name = name or "ullah_astrocyte"
+    name += suffix
+
+    if Jglu_fn is not None:
+        def Jglu(x, u, p: dict, t):
+            return Jglu_fn(x, u, p, t)
+    else:
+        def Jglu(x, u, p, t):
+            return 0
+
+    def func(x, u, p: dict, t):
+        Ca, h, IP3 = x[0], x[1], x[2]
+        # inputs: glutamate-induced IP3 flux and gap junction currents
+        J_Gca, J_Gip3 = u[1], u[2]
+
+        # Eq. (9) fluxes
+        driving = p["c0"] / p["c1"] - (1 + 1 / p["c1"]) * Ca
+        J_ER = p["c1"] * p["v1"] * (Ca**3) * (h**3) * (IP3**3) \
+            / (((IP3 + p["d1"])**3) * ((Ca + p["d5"])**3)) * driving
+        J_pump = p["v3"] * Ca**2 / (p["k3"]**2 + Ca**2)
+        J_leak = p["c1"] * p["v2"] * driving
+        J_in = p["v6"] * IP3**2 / (p["k2"]**2 + IP3**2)
+        J_out = p["k1"] * Ca
+        J_PLC = p["v4"] * (Ca + (1 - p["alpha"]) * p["k4"]) / (Ca + p["k4"])
+
+        # Eq. (8)
+        dCa = J_ER - J_pump + J_leak + J_in - J_out + J_Gca
+        dh = p["a2"] * (p["d2"] * (IP3 + p["d1"]) / (IP3 + p["d3"]) * (1 - h) - Ca * h)
+        dIP3 = (p["IP3_star"] - IP3) / p["tau_ip3"] + J_PLC + Jglu(x, u, p, t) + J_Gip3
+        return jnp.stack([dCa, dh, dIP3])
+
+    return DynamicalSystem(name=name, state_vars=[VarSpec("Ca"), VarSpec("h"), VarSpec("IP3")],
+                           fn=func,
+                           input_vars=[VarSpec("Glu"), VarSpec("J_Gca"), VarSpec("J_Gip3")],
+                           outputs=["Ca", "IP3"],
+                           params=pars, domain="continuous")
 
 
 def izhikevich_neuron(name="", suffix="", ext_current_fn=None, synapse_fn=None, pars=None):
@@ -31,21 +70,38 @@ def izhikevich_neuron(name="", suffix="", ext_current_fn=None, synapse_fn=None, 
                            input_vars=[VarSpec("V_pre")], outputs=["V"],
                            params=pars, domain="continuous")
 
+
 def izhikevich_threshold(voltage_indices, threshold=30.0):
     fn = make_threshold_condition(voltage_indices, threshold)
     return fn
 
-def izhikevich_synapse(name="", suffix="", ):
-    def fn(x, u, p, t):
-        return jnp.atleast_1d(x[0] + p["dw"])
-    pass
 
-def izhikevich_spike(voltage_indices, aux_indices, v_reset, aux_inc, threshold=30.0, synapse_step_fn=None):
+def izhikevich_synapse(name="", suffix="", pars=None):
+    name = name or "izhikevich_synapse"
+
+    def func(x, u, p, t):
+        G = x[0]
+        dG = -p["alpha_glu"]*G
+        return jnp.stack([dG])
+    
+    return DynamicalSystem(name=name, state_vars=[VarSpec("G")],
+                           fn=func, outputs=["G"],
+                           params=pars, domain="continuous")
+
+
+def izhikevich_spike(voltage_indices, aux_indices, v_reset, aux_inc, threshold=30.0, 
+                     syn_indices=None, syn_inc=0.0, synapse_step_fn=None):
+    
     voltage_indices_arr = jnp.asarray(voltage_indices)
     aux_indices_arr = jnp.asarray(aux_indices)
+
     threshold_arr = jnp.broadcast_to(jnp.asarray(threshold, dtype=jnp.float64), voltage_indices_arr.shape)
     v_reset_arr = jnp.broadcast_to(jnp.asarray(v_reset, dtype=jnp.float64), voltage_indices_arr.shape)
     aux_inc_arr = jnp.broadcast_to(jnp.asarray(aux_inc, dtype=jnp.float64), aux_indices_arr.shape)
+
+    if syn_indices is not None:
+        syn_indices_arr = jnp.asarray(syn_indices)
+        syn_inc_arr = jnp.broadcast_to(jnp.asarray(syn_inc, dtype=jnp.float64), syn_indices_arr.shape)
 
     def jump_fn(ts, y, args):
         v = y[voltage_indices_arr]
@@ -57,6 +113,9 @@ def izhikevich_spike(voltage_indices, aux_indices, v_reset, aux_inc, threshold=3
         )
         y = y.at[voltage_indices_arr].set(jnp.where(spiked, v_reset_arr, v))
         y = y.at[aux_indices_arr].add(jnp.where(spiked, aux_inc_arr, 0.0))
+        if syn_indices is not None:
+            # syn_indices[i] is the synapse driven by neuron i
+            y = y.at[syn_indices_arr].add(jnp.where(spiked, syn_inc_arr, 0.0))
         # NOTE: increment of u before or after the synapse update?
         if synapse_step_fn is not None:
             y = synapse_step_fn(ts, y, args)
@@ -140,3 +199,52 @@ if __name__ == "__main__":
     plt.plot(ts, ys.transpose()[2])
     plt.plot(ts, ys.transpose()[3])
     plt.show()
+
+    # TEST 3: izhikevich + glutammate synapse
+
+    pars_syn = {"alpha_glu": 0.001}
+    izh_syn = izhikevich_synapse(pars=pars_syn)
+
+    izh_neu_syn = merge([iz_neu, izh_syn], "izh_neu_syn")
+
+    # Threshold and jump conditions for the newtork
+    syn_cond_fn = izhikevich_threshold([0])
+    syn_jump_fn = izhikevich_spike([0], [1], -50.0, 2.0,
+                                   syn_indices=[2], syn_inc=1.0)
+
+    ys, ts, n_events, event_times, _, _ = integrate_traj_hybrid_jit(izh_neu_syn, syn_cond_fn, syn_jump_fn,
+    y0=jnp.array([-80, -10.0, 10]),
+    args=None,
+    t0=0,
+    t1=455,
+    n_intervals=150000)
+
+    plt.plot(ts, ys.transpose()[0])
+    plt.plot(ts, ys.transpose()[1])
+    plt.plot(ts, ys.transpose()[2])
+    plt.show()
+
+    # TEST 4
+
+    astro_pars = {
+        "c0": 2.0,
+        "c1": 0.185,
+        "v1": 6.0,
+        "v2": 0.11,
+        "v3": 2.2,
+        "v4": 0.3,
+        "v6": 0.2,
+        "k1": 0.5,
+        "k2": 1.0,
+        "k3": 0.1,
+        "k4": 1.1,
+        "d1": 0.13,
+        "d2": 1.049,
+        "d3": 0.9434,
+        "d5": 0.082,
+        "alpha": 0.8,
+        "IP3_star": 0.16,
+        "tau_ip3": 1.0 / 0.14,
+    }
+
+    astrocyte = ullah_astrocyte(pars=astro_pars)

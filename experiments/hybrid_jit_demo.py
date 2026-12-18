@@ -73,7 +73,7 @@ plt.plot(sol_eager.ys.transpose()[0])
 plt.show()
 
 MAX_EVENTS = 2000
-t_final, y_final, event_times, event_states, n_events = spiking_integrator_jit(
+t_final, y_final, params_final, event_times, event_states, n_events = spiking_integrator_jit(
     net, VOLTAGE_IDX, THRESHOLD, V_RESET,
     y0, net.default_params, T0, T1, DT0, max_events=MAX_EVENTS, diffeqsolve_kwargs={"saveat": dfx.SaveAt(t1=True)}
 )
@@ -105,7 +105,7 @@ jitted = jax.jit(
     static_argnames=("max_events", "system"),
 )
 
-t_final_j, y_final_j, event_times_j, event_states_j, n_events_j = jitted(
+t_final_j, y_final_j, params_final_j, event_times_j, event_states_j, n_events_j = jitted(
     net, VOLTAGE_IDX, THRESHOLD, V_RESET, y0, net.default_params,
 )
 assert int(n_events_j) == n_eager
@@ -117,7 +117,7 @@ print("[2] PASS: identical result under an actual jax.jit wrapper")
 # 3) max_events as a hard bound: too small -> truncates, n_events flags it
 # ---------------------------------------------------------------------
 SMALL_BOUND = 3
-_, _, event_times_small, _, n_events_small = spiking_integrator_jit(
+_, _, _, event_times_small, _, n_events_small = spiking_integrator_jit(
     net, VOLTAGE_IDX, THRESHOLD, V_RESET,
     y0, net.default_params, T0, T1, DT0, max_events=SMALL_BOUND,
 )
@@ -145,7 +145,7 @@ def run_one(I_value, y0_i):
     )
 
 batched = jax.vmap(run_one, in_axes=(0, None))(I_values, y0)
-t_final_b, y_final_b, event_times_b, event_states_b, n_events_b = batched
+t_final_b, y_final_b, params_final_b, event_times_b, event_states_b, n_events_b = batched
 
 print("\n[4] batch results (drive current -> spike count, final synapse weight):")
 for i in range(batch_size):

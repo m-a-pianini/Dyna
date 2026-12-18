@@ -119,7 +119,7 @@ def izhikevich_spike(voltage_indices, aux_indices, v_reset, aux_inc, threshold=3
         # NOTE: increment of u before or after the synapse update?
         if synapse_step_fn is not None:
             y = synapse_step_fn(ts, y, args)
-        return y
+        return y, args
     return jump_fn
 
 if __name__ == "__main__":
@@ -248,3 +248,16 @@ if __name__ == "__main__":
     }
 
     astrocyte = ullah_astrocyte(pars=astro_pars)
+
+    # Requirements: the current Jglu is activated only if
+    # More than F% of the neurons connected to the astrocyte fired
+    # In the past tau
+
+    # Condition: #mean(G > Gth) - F% (time independent)
+    # Jump: modify the parameter T_in of Jglu in the astrocyte To condition_t
+    # We need a new integration routine
+
+    # DONE
+
+    # But then the network is "free" so long as we 
+    # do the wiring in a reasonable manner 

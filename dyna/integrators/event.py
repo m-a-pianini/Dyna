@@ -57,7 +57,7 @@ the `sol.ts[-1] < t1` fallback should hold regardless.
 from __future__ import annotations
 
 import warnings
-from typing import Any, Callable, List, NamedTuple, Optional, Sequence, Union
+from typing import Any, Callable, List, NamedTuple, Optional, Tuple, Union
 from functools import partial
 
 import numpy as np
@@ -83,7 +83,7 @@ DEFAULT_ROOT_FINDER = optx.Newton(rtol=1e-3, atol=1e-5, norm=optx.rms_norm, cauc
 
 FlowFn = Callable[[Any, jnp.ndarray, Any], jnp.ndarray]   # (t, y, args) -> dy
 CondFn = Callable[..., Any]                               # (t, y, args, **kwargs) -> scalar
-JumpFn = Callable[[jnp.ndarray, jnp.ndarray, Any], jnp.ndarray]
+JumpFn = Callable[[jnp.ndarray, jnp.ndarray, Any], Tuple[jnp.ndarray, Any]]
 
 
 # TODO: uniform solution formats
@@ -206,7 +206,8 @@ def integrate_hybrid(
         jump_times = jnp.asarray(
             (event_times if event_times else [-np.inf]) + [t_stop]
         )
-        y_jumped = jnp.asarray(jump_fn(jump_times, jnp.asarray(y_stop), args))
+        y_jumped, _ = jump_fn(jump_times, jnp.asarray(y_stop), args)
+        y_jumped = jnp.asarray(y_jumped)
         event_times.append(t_stop)
         # TODO: This is probably wrong
         # Replace the pre-jump endpoint instead of adding a second sample at
@@ -261,6 +262,9 @@ _EVENT_OCCURRED = getattr(getattr(dfx, "RESULTS", None), "event_occurred", None)
 
 
 # TODO: add direction arg
+# TODO: idea to simplify this routine
+# Use the integrate_hybrid_jit with a saveat or a fixed size array, so the output shape is known at compile
+# only thing is to manage events
 @partial(jax.jit, static_argnames=("system", "cond_fn", "jump_fn", "solver", "n_intervals"))
 def integrate_traj_hybrid_jit(
     system: Union[DynamicalSystem, FlowFn],
@@ -284,6 +288,7 @@ def integrate_traj_hybrid_jit(
     event = dfx.Event(cond_fn, root_finder, direction=False)
 
     y0 = jnp.asarray(y0)
+    params0 = args
     grid = jnp.linspace(t0, t1, n_intervals + 1)
     event_times0 = jnp.full((n_intervals,), jnp.nan, dtype=y0.dtype)
     event_states0 = jnp.full((n_intervals,) + y0.shape, jnp.nan, dtype=y0.dtype)
@@ -292,22 +297,24 @@ def integrate_traj_hybrid_jit(
 
     # Outer logic: integrate on a grid of n_intervals
     def interval_body(sample_idx, carry):
-        y, event_idx, event_times, event_states = carry
+        y, pars, event_idx, event_times, event_states = carry
         interval_t0 = grid[sample_idx]
         interval_t1 = grid[sample_idx + 1]
 
         def event_cond(inner_carry):
-            t, _, idx, _, _ = inner_carry
+            t, _, idx, _, _, _ = inner_carry
             # Careful: here n_intervals is used as a limit on the number of events
             # It is not a problem, as having more events than timesteps makes the integration
             # impossible within this framework
             return jnp.logical_and(t < interval_t1 - 1e-9, idx < n_intervals)
 
         def event_body(inner_carry):
-            t, state, idx, times, states = inner_carry
+            t, state, idx, times, states, params = inner_carry
+            # TODO: check if these are not too many timesteps, as dt0 seems too small
+            # TODO: possibly substitute with just one step of the solver
             sol = dfx.diffeqsolve(
                 term, solver, t0=t, t1=interval_t1,
-                dt0=(t1 - t0) / n_intervals, y0=state, args=args,
+                dt0=(t1 - t0) / n_intervals, y0=state, args=params,
                 event=event, saveat=dfx.SaveAt(t1=True),
                 max_steps=1000000, **diffeqsolve_kwargs,
             )
@@ -321,30 +328,31 @@ def integrate_traj_hybrid_jit(
                 jnp.where(jnp.isfinite(times), times, -jnp.inf),
                 jnp.asarray([t_stop], dtype=times.dtype),
             ))
-            y_jumped = jnp.asarray(jump_fn(jump_times, y_stop, args))
+            y_jumped, next_params = jump_fn(jump_times, y_stop, params)
+            y_jumped = jnp.asarray(y_jumped)
             next_state = jnp.where(fired, y_jumped, y_stop)
             next_times = jnp.where(fired, times.at[idx].set(t_stop), times)
             next_states = jnp.where(fired, states.at[idx].set(y_jumped), states)
             next_idx = idx + jnp.where(fired, 1, 0)
-            return t_stop, next_state, next_idx, next_times, next_states
+            return t_stop, next_state, next_idx, next_times, next_states, next_params
 
         # Inner logic: integrate inside a interval up until the end, stopping at events to
         # make the jump step
-        _, y_final, event_idx, event_times, event_states = jax.lax.while_loop(
+        _, y_final, event_idx, event_times, event_states, event_params = jax.lax.while_loop(
             event_cond, event_body,
-            (interval_t0, y, event_idx, event_times, event_states),
+            (interval_t0, y, event_idx, event_times, event_states, pars),
         )
-        return y_final, event_idx, event_times, event_states
+        return y_final, event_params, event_idx, event_times, event_states
 
     def sample_body(sample_idx, carry):
-        y, event_idx, event_times, event_states, out = carry
-        y, event_idx, event_times, event_states = interval_body(
-            sample_idx, (y, event_idx, event_times, event_states)
+        y, pars, event_idx, event_times, event_states, out = carry
+        y, pars, event_idx, event_times, event_states = interval_body(
+            sample_idx, (y, pars, event_idx, event_times, event_states)
         )
-        return y, event_idx, event_times, event_states, out.at[sample_idx + 1].set(y)
+        return y, pars, event_idx, event_times, event_states, out.at[sample_idx + 1].set(y)
 
-    carry0 = (y0, 0, event_times0, event_states0, out0)
-    y_final, n_events, event_times, event_states, out = jax.lax.fori_loop(
+    carry0 = (y0, params0, 0, event_times0, event_states0, out0)
+    y_final, pars_final, n_events, event_times, event_states, out = jax.lax.fori_loop(
         0, n_intervals, sample_body, carry0
     )
     return out, grid, n_events, event_times, event_states, n_intervals + 1
@@ -388,18 +396,19 @@ def integrate_hybrid_jit(
     event = dfx.Event(cond_fn, root_finder, direction=False)
 
     y0 = jnp.asarray(y0)
+    params0 = args
     event_times0 = jnp.full((max_events,), jnp.nan)
     event_states0 = jnp.full((max_events,) + y0.shape, jnp.nan)
 
     def cond(carry):
-        t, y, idx, ets, ess = carry
+        t, y, params, idx, ets, ess = carry
         return jnp.logical_and(t < t1 - 1e-9, idx < max_events)
 
     def body(carry):
-        t, y, idx, ets, ess = carry
+        t, y, params, idx, ets, ess = carry
         sol = dfx.diffeqsolve(
             term, solver, t0=t, t1=t1, dt0=dt0, y0=y,
-            args=args, event=event, max_steps=1000000,
+            args=params, event=event, max_steps=1000000,
             **diffeqsolve_kwargs,
         )
         t_stop = sol.ts[-1]
@@ -413,14 +422,15 @@ def integrate_hybrid_jit(
             jnp.where(jnp.isfinite(ets), ets, -jnp.inf),
             jnp.asarray([t_stop], dtype=ets.dtype),
         ))
-        y_jumped = jnp.asarray(jump_fn(jump_times, jnp.asarray(y_stop), args))
+        y_jumped, params_jumped = jump_fn(jump_times, jnp.asarray(y_stop), params)
+        y_jumped = jnp.asarray(y_jumped)
         y_next = jnp.where(fired, y_jumped, y_stop)
         ets_next = jnp.where(fired, ets.at[idx].set(t_stop), ets)
         ess_next = jnp.where(fired, ess.at[idx].set(y_jumped), ess)
         idx_next = idx + jnp.where(fired, 1, 0)
-        return (t_stop, y_next, idx_next, ets_next, ess_next)
+        return (t_stop, y_next, params_jumped, idx_next, ets_next, ess_next)
 
-    t_final, y_final, n_events, event_times, event_states = jax.lax.while_loop(
-        cond, body, (t0, y0, 0, event_times0, event_states0)
+    t_final, y_final, params_final, n_events, event_times, event_states = jax.lax.while_loop(
+        cond, body, (t0, y0, params0, 0, event_times0, event_states0)
     )
-    return t_final, y_final, event_times, event_states, n_events
+    return t_final, y_final, params_final, event_times, event_states, n_events

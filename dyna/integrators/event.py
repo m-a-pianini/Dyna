@@ -288,7 +288,7 @@ def integrate_traj_hybrid_jit(
     event = dfx.Event(cond_fn, root_finder, direction=False)
 
     y0 = jnp.asarray(y0)
-    params0 = args
+    params0 = jax.tree.map(lambda x: jnp.asarray(x, dtype=y0.dtype), args)
     grid = jnp.linspace(t0, t1, n_intervals + 1)
     event_times0 = jnp.full((n_intervals,), jnp.nan, dtype=y0.dtype)
     event_states0 = jnp.full((n_intervals,) + y0.shape, jnp.nan, dtype=y0.dtype)
@@ -330,6 +330,11 @@ def integrate_traj_hybrid_jit(
             ))
             y_jumped, next_params = jump_fn(jump_times, y_stop, params)
             y_jumped = jnp.asarray(y_jumped)
+
+            # params update, as per the fired condition
+            next_params = jax.tree.map(
+                lambda new, old: jnp.where(fired, new, old).astype(old.dtype),
+                next_params, params)
             next_state = jnp.where(fired, y_jumped, y_stop)
             next_times = jnp.where(fired, times.at[idx].set(t_stop), times)
             next_states = jnp.where(fired, states.at[idx].set(y_jumped), states)
@@ -396,7 +401,7 @@ def integrate_hybrid_jit(
     event = dfx.Event(cond_fn, root_finder, direction=False)
 
     y0 = jnp.asarray(y0)
-    params0 = args
+    params0 = jax.tree.map(lambda x: jnp.asarray(x, dtype=y0.dtype), args)
     event_times0 = jnp.full((max_events,), jnp.nan)
     event_states0 = jnp.full((max_events,) + y0.shape, jnp.nan)
 
@@ -424,11 +429,16 @@ def integrate_hybrid_jit(
         ))
         y_jumped, params_jumped = jump_fn(jump_times, jnp.asarray(y_stop), params)
         y_jumped = jnp.asarray(y_jumped)
+
+        # params update, as per the fired condition
+        next_params = jax.tree.map(
+            lambda new, old: jnp.where(fired, new, old).astype(old.dtype),
+            params_jumped, params)
         y_next = jnp.where(fired, y_jumped, y_stop)
         ets_next = jnp.where(fired, ets.at[idx].set(t_stop), ets)
         ess_next = jnp.where(fired, ess.at[idx].set(y_jumped), ess)
         idx_next = idx + jnp.where(fired, 1, 0)
-        return (t_stop, y_next, params_jumped, idx_next, ets_next, ess_next)
+        return (t_stop, y_next, next_params, idx_next, ets_next, ess_next)
 
     t_final, y_final, params_final, n_events, event_times, event_states = jax.lax.while_loop(
         cond, body, (t0, y0, params0, 0, event_times0, event_states0)

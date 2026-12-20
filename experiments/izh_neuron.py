@@ -118,9 +118,59 @@ def izhikevich_spike(voltage_indices, aux_indices, v_reset, aux_inc, threshold=3
             y = y.at[syn_indices_arr].add(jnp.where(spiked, syn_inc_arr, 0.0))
         # NOTE: increment of u before or after the synapse update?
         if synapse_step_fn is not None:
-            y = synapse_step_fn(ts, y, args)
+            y, args = synapse_step_fn(ts, y, args)
         return y, args
     return jump_fn
+
+
+def izh_astro_spike(voltage_indices, aux_indices, ca_indices, v_reset, ca_thr, aux_inc, v_threshold=30.0,
+                     syn_indices=None, syn_inc=0.0, synapse_step_fn=None):
+
+    # TODO: add routing of astrocyte connectome
+    
+    voltage_indices_arr = jnp.asarray(voltage_indices)
+    aux_indices_arr = jnp.asarray(aux_indices)
+    ca_indices_arr = jnp.asarray(ca_indices)
+
+    threshold_arr = jnp.broadcast_to(jnp.asarray(v_threshold, dtype=jnp.float64), voltage_indices_arr.shape)
+    ca_thr_arr = jnp.broadcast_to(jnp.asarray(ca_thr, dtype=jnp.float64), ca_indices_arr.shape)
+    v_reset_arr = jnp.broadcast_to(jnp.asarray(v_reset, dtype=jnp.float64), voltage_indices_arr.shape)
+    aux_inc_arr = jnp.broadcast_to(jnp.asarray(aux_inc, dtype=jnp.float64), aux_indices_arr.shape)
+
+    if syn_indices is not None:
+        syn_indices_arr = jnp.asarray(syn_indices)
+        syn_inc_arr = jnp.broadcast_to(jnp.asarray(syn_inc, dtype=jnp.float64), syn_indices_arr.shape)
+
+    def jump_fn(ts, y, args):
+        v = y[voltage_indices_arr]
+        ca = y[ca_indices_arr]
+
+        v_margins = threshold_arr - v
+        ca_margins = ca_thr_arr - ca
+
+        v_spiked = jnp.logical_or(
+            v_margins <= jnp.asarray(1e-5, dtype=v.dtype),
+            v_margins == jnp.min(v_margins),
+        )
+        ca_spiked = jnp.logical_and(ca_margins <= jnp.asarray(0, dtype=ca.dtype),
+            ca_margins == jnp.min(jnp.abs(ca_margins)))
+
+        y = y.at[voltage_indices_arr].set(jnp.where(v_spiked, v_reset_arr, v))
+        y = y.at[aux_indices_arr].add(jnp.where(v_spiked, aux_inc_arr, 0.0))
+        if syn_indices is not None:
+            # syn_indices[i] is the synapse driven by neuron i
+            y = y.at[syn_indices_arr].add(jnp.where(v_spiked, syn_inc_arr, 0.0))
+        # NOTE: increment of u before or after the synapse update?
+
+        """        thr_astro = ca_spiked
+        influenced_neurons = thr_astro
+        args[influenced_neurons] = None"""
+
+        if synapse_step_fn is not None:
+            y, args = synapse_step_fn(ts, y, args)
+        return y, args
+    return jump_fn
+
 
 if __name__ == "__main__":
     import jax
@@ -173,6 +223,8 @@ if __name__ == "__main__":
     # TEST 2: network of izhikevich
     # BE CAREFUL! A NEW SET OF PARAMS IS NECESSARY
 
+    iz_neu = izhikevich_neuron(name=BASE_NAME, suffix="_1", pars=pars, ext_current_fn=Iext, synapse_fn=synapse)
+
     pars2 = {"a": 0.02, "b": 0.2, "t_1": 0.0, "I_1": 0.0, "w": 1, "k_pre": 1}
     iz_neu2 = izhikevich_neuron(name=BASE_NAME, suffix="_2", ext_current_fn=None, synapse_fn=synapse, pars=pars2)
 
@@ -180,8 +232,9 @@ if __name__ == "__main__":
                   (iz_neu2.name, iz_neu2.outputs[0], iz_neu.name, iz_neu.input_vars[0].name)]
 
     network = connect([iz_neu, iz_neu2], connectome, "izh_network")
-    print(network.state_vars, network.input_vars or "\nNone",
+    print(network.state_vars, network.input_vars or "\nNone\n",
           network.default_params)
+    print(network._G)
 
     # Threshold and jump conditions for the newtork
     net_cond_fn = izhikevich_threshold([0, 2])
@@ -201,6 +254,8 @@ if __name__ == "__main__":
     plt.show()
 
     # TEST 3: izhikevich + glutammate synapse
+
+    iz_neu = izhikevich_neuron(name=BASE_NAME, suffix="_1", pars=pars, ext_current_fn=Iext)
 
     pars_syn = {"alpha_glu": 0.001}
     izh_syn = izhikevich_synapse(pars=pars_syn)
@@ -224,7 +279,30 @@ if __name__ == "__main__":
     plt.plot(ts, ys.transpose()[2])
     plt.show()
 
-    # TEST 4
+    # TEST 4: parameters update on event
+
+    def syn_update(ts, y, args: dict):
+        s = args[izh_syn.name]
+        new_args = {**args, izh_syn.name: {**s, "alpha_glu": s["alpha_glu"] + 0.002}}
+        return y, new_args
+
+    syn_cond_fn = izhikevich_threshold([0])
+    syn_jump_fn = izhikevich_spike([0], [1], -50.0, 2.0,
+                                   syn_indices=[2], syn_inc=1.0, synapse_step_fn=syn_update)
+
+    ys, ts, n_events, event_times, _, _ = integrate_traj_hybrid_jit(izh_neu_syn, syn_cond_fn, syn_jump_fn,
+    y0=jnp.array([-80, -10.0, 10]),
+    args=izh_neu_syn.default_params,
+    t0=0,
+    t1=455,
+    n_intervals=150000)
+
+    plt.plot(ts, ys.transpose()[0])
+    plt.plot(ts, ys.transpose()[1])
+    plt.plot(ts, ys.transpose()[2])
+    plt.show()
+
+    # TEST 5: 
 
     astro_pars = {
         "c0": 2.0,
@@ -255,9 +333,29 @@ if __name__ == "__main__":
 
     # Condition: #mean(G > Gth) - F% (time independent)
     # Jump: modify the parameter T_in of Jglu in the astrocyte To condition_t
-    # We need a new integration routine
-
-    # DONE
 
     # But then the network is "free" so long as we 
     # do the wiring in a reasonable manner 
+
+    # Neurons network (pre_neuron, post_neuron)
+    # Astrocyte network (astrocyte, synapse (edge of precedent graph))
+
+    # DynamicalSystem interface has self._state_slices
+    # We can crawl back from the variable indexes to system names
+
+    # We just need to address the single synapse linking
+    # in CompSys._G: G[dest_slice] = source_slice
+
+    # CONNETTOMA: 
+
+
+    # Ca a soglia ad indice X -> 
+    # via self._state_slices -> nome astrocita che ha sparato ->
+    # via connettoma -> nome sinapsi alle quali è attaccato ->
+    # Per ogni neurone postsinaptico:
+        # via self._G[slice_post] -> 
+
+
+    # Idea: graph of astrocyte+synapses (synapse nodes as edges of the neurons graph)
+
+    # TEST 5: astrocyte and neuron network

@@ -17,7 +17,6 @@ def make_threshold_condition(
 ) -> CondFn:
     """Return the first threshold condition across the selected voltages."""
     voltage_indices_arr = jnp.asarray(voltage_indices)
-    # TODO: assert shape compatibility?
     threshold_arr = jnp.broadcast_to(jnp.asarray(threshold, dtype=jnp.float64), voltage_indices_arr.shape)
 
     def cond_fn(t, y, args, **kwargs):
@@ -37,7 +36,7 @@ def make_spike_jump(
     threshold_arr = jnp.broadcast_to(jnp.asarray(threshold, dtype=jnp.float64), voltage_indices_arr.shape)
     v_reset_arr = jnp.broadcast_to(jnp.asarray(v_reset, dtype=jnp.float64), voltage_indices_arr.shape)
 
-    def jump_fn(ts, y, args):
+    def jump_fn(ts, y, args, event_mask):
         v = y[voltage_indices_arr]
         margins = threshold_arr - v
         spiked = jnp.logical_or(
@@ -46,7 +45,7 @@ def make_spike_jump(
         )
         y = y.at[voltage_indices_arr].set(jnp.where(spiked, v_reset_arr, v))
         if synapse_step_fn is not None:
-            y = synapse_step_fn(ts, y, args)
+            y, args = synapse_step_fn(ts, y, args)
         return y, args
 
     return jump_fn

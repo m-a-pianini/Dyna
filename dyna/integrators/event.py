@@ -83,7 +83,7 @@ DEFAULT_ROOT_FINDER = optx.Newton(rtol=1e-3, atol=1e-5, norm=optx.rms_norm, cauc
 
 FlowFn = Callable[[Any, jnp.ndarray, Any], jnp.ndarray]   # (t, y, args) -> dy
 CondFn = Callable[..., Any]                               # (t, y, args, **kwargs) -> scalar
-JumpFn = Callable[[jnp.ndarray, jnp.ndarray, Any], Tuple[jnp.ndarray, Any]]
+JumpFn = Callable[[jnp.ndarray, jnp.ndarray, Any, Any], Tuple[jnp.ndarray, Any]] # (t, y, args, event_mask) -> y_new, args_new
 
 
 # TODO: uniform solution formats
@@ -115,7 +115,7 @@ def _as_step(system: Union[DynamicalSystem, JumpFn]) -> JumpFn:
     to apply a composite's discrete part (e.g. synapse updates) inside a jump."""
     if isinstance(system, DynamicalSystem):
         u0 = jnp.zeros((system.input_size,))
-        return lambda ts, y, args: system.step(y, u0, args, ts[-1])
+        return lambda ts, y, args, event_mask: system.step(y, u0, args, ts[-1])
     return system
 
 
@@ -206,7 +206,7 @@ def integrate_hybrid(
         jump_times = jnp.asarray(
             (event_times if event_times else [-np.inf]) + [t_stop]
         )
-        y_jumped, _ = jump_fn(jump_times, jnp.asarray(y_stop), args)
+        y_jumped, _ = jump_fn(jump_times, jnp.asarray(y_stop), args, event_mask)
         y_jumped = jnp.asarray(y_jumped)
         event_times.append(t_stop)
         # TODO: This is probably wrong
@@ -320,6 +320,7 @@ def integrate_traj_hybrid_jit(
             )
             t_stop = sol.ts[-1]
             y_stop = sol.ys[-1]
+            event_mask = sol.event_mask
             if _EVENT_OCCURRED is not None:
                 fired = sol.result == _EVENT_OCCURRED
             else:
@@ -328,7 +329,7 @@ def integrate_traj_hybrid_jit(
                 jnp.where(jnp.isfinite(times), times, -jnp.inf),
                 jnp.asarray([t_stop], dtype=times.dtype),
             ))
-            y_jumped, next_params = jump_fn(jump_times, y_stop, params)
+            y_jumped, next_params = jump_fn(jump_times, y_stop, params, event_mask)
             y_jumped = jnp.asarray(y_jumped)
 
             # params update, as per the fired condition
@@ -418,6 +419,7 @@ def integrate_hybrid_jit(
         )
         t_stop = sol.ts[-1]
         y_stop = sol.ys[-1]
+        event_mask = sol.event_mask
 
         if _EVENT_OCCURRED is not None:
             fired = sol.result == _EVENT_OCCURRED
@@ -427,7 +429,7 @@ def integrate_hybrid_jit(
             jnp.where(jnp.isfinite(ets), ets, -jnp.inf),
             jnp.asarray([t_stop], dtype=ets.dtype),
         ))
-        y_jumped, params_jumped = jump_fn(jump_times, jnp.asarray(y_stop), params)
+        y_jumped, params_jumped = jump_fn(jump_times, jnp.asarray(y_stop), params, event_mask)
         y_jumped = jnp.asarray(y_jumped)
 
         # params update, as per the fired condition

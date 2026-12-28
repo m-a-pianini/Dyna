@@ -1,0 +1,310 @@
+from dyna.dynsys import VarSpec, DynamicalSystem, CompositeSystem, merge, merge_graphs, wire_omogeneous_systems
+from dyna.integrators import make_threshold_condition
+
+VOLTAGE_VAR = "V"
+AUX_VAR = "U"
+GLUTAMMATE_VAR = "G"
+CA_VAR = "Ca"
+
+def izhikevich_neuron(name="", suffix="", ext_current_fn=None, synapse_fn=None, pars=None, inputs=1):
+    name = name or "izhikevich_neuron"
+    name += suffix
+
+    if ext_current_fn is not None:
+        def Iext(x, u, p: dict, t):
+            return ext_current_fn(x, u, p, t)
+    else:
+        def Iext(x, u, p, t):
+            return 0
+
+    if synapse_fn is not None:
+        def syn_fn(x, u, p: dict, t):
+            return synapse_fn(x, u, p, t)
+    else:
+        def syn_fn(x, u, p: dict, t):
+            return 0
+            
+    def func(x, u, p: dict, t):
+        V, U  = x[0], x[1]
+        dV = 0.04*(V**2) + 5*V - U + 140 + syn_fn(x, u, p, t) + Iext(x, u, p, t)
+        dU = p["a"]*(p["b"]*V - U)
+        return jnp.stack([dV, dU])
+
+    ins = [VarSpec(f"V_pre_{i}") for i in range(inputs)]
+    inj_current = VarSpec("Iext")
+
+    return DynamicalSystem(name=name, state_vars=[VarSpec(VOLTAGE_VAR), VarSpec(AUX_VAR)],
+                           fn=func,
+                           input_vars=ins, outputs=[VOLTAGE_VAR],
+                           params=pars, domain="continuous")
+
+def ullah_astrocyte(name="", suffix="", pars=None, Jglu_fn=None, glu_inputs=1):
+    name = name or "ullah_astrocyte"
+    name += suffix
+
+    if Jglu_fn is not None:
+        def Jglu(x, u, p: dict, t):
+            return Jglu_fn(x, u, p, t)
+    else:
+        def Jglu(x, u, p, t):
+            return 0
+
+    def func(x, u, p: dict, t):
+        Ca, h, IP3 = x[0], x[1], x[2]
+        # inputs: glutamate-induced IP3 flux and gap junction currents
+        J_Gca, J_Gip3 = u[1], u[2]
+
+        # Eq. (9) fluxes
+        driving = p["c0"] / p["c1"] - (1 + 1 / p["c1"]) * Ca
+        J_ER = p["c1"] * p["v1"] * (Ca**3) * (h**3) * (IP3**3) \
+            / (((IP3 + p["d1"])**3) * ((Ca + p["d5"])**3)) * driving
+        J_pump = p["v3"] * Ca**2 / (p["k3"]**2 + Ca**2)
+        J_leak = p["c1"] * p["v2"] * driving
+        J_in = p["v6"] * IP3**2 / (p["k2"]**2 + IP3**2)
+        J_out = p["k1"] * Ca
+        J_PLC = p["v4"] * (Ca + (1 - p["alpha"]) * p["k4"]) / (Ca + p["k4"])
+
+        # Eq. (8)
+        dCa = J_ER - J_pump + J_leak + J_in - J_out + J_Gca
+        dh = p["a2"] * (p["d2"] * (IP3 + p["d1"]) / (IP3 + p["d3"]) * (1 - h) - Ca * h)
+        dIP3 = (p["IP3_star"] - IP3) / p["tau_ip3"] + J_PLC + Jglu(x, u, p, t) + J_Gip3
+        return jnp.stack([dCa, dh, dIP3])
+
+    glu_vars = [VarSpec(GLUTAMMATE_VAR + f"_{i}") for i in range(glu_inputs)]
+
+    return DynamicalSystem(name=name, state_vars=[VarSpec(CA_VAR), VarSpec("h"), VarSpec("IP3")],
+                           fn=func,
+                           input_vars=glu_vars + [VarSpec("J_Gca"), VarSpec("J_Gip3")],
+                           outputs=[CA_VAR, "IP3"],
+                           params=pars, domain="continuous")
+
+
+def glutammate_synapse(name="", suffix="", pars=None):
+    name = name or "glutammate_synapse"
+
+    def func(x, u, p, t):
+        G = x[0]
+        dG = -p["alpha_glu"]*G
+        return jnp.stack([dG])
+    
+    return DynamicalSystem(name=name + suffix, state_vars=[VarSpec(GLUTAMMATE_VAR)],
+                           fn=func, outputs=[GLUTAMMATE_VAR],
+                           params=pars, domain="continuous")
+
+def izhikevich_threshold(voltage_indices, threshold=30.0):
+    fn = make_threshold_condition(voltage_indices, threshold)
+    return fn
+
+def astro_network_spike(voltage_indices, aux_indices, v_reset, aux_inc, threshold=30.0, 
+                     syn_indices=None, syn_inc=0.0, synapse_step_fn=None):
+
+    voltage_indices_arr = jnp.asarray(voltage_indices, dtype=int)
+    aux_indices_arr = jnp.asarray(aux_indices, dtype=int)
+
+    threshold_arr = jnp.broadcast_to(jnp.asarray(threshold, dtype=jnp.float64), voltage_indices_arr.shape)
+    v_reset_arr = jnp.broadcast_to(jnp.asarray(v_reset, dtype=jnp.float64), voltage_indices_arr.shape)
+    aux_inc_arr = jnp.broadcast_to(jnp.asarray(aux_inc, dtype=jnp.float64), aux_indices_arr.shape)
+
+    if syn_indices is not None:
+        syn_indices_arr = jnp.asarray(syn_indices)
+        syn_inc_arr = jnp.broadcast_to(jnp.asarray(syn_inc, dtype=jnp.float64), syn_indices_arr.shape)
+
+    def jump_fn(ts, y, args, event_mask):
+        v = y[voltage_indices_arr]
+        margins = threshold_arr - v
+        # This prevents in principle simultaneous events
+        # One can enable them by eliminating the second condition
+        spiked = margins == jnp.min(margins)
+
+        # NOTE: this works only until voltage, aux and synapse variables are aligned
+        y = y.at[voltage_indices_arr].set(jnp.where(spiked, v_reset_arr, v))
+        y = y.at[aux_indices_arr].add(jnp.where(spiked, aux_inc_arr, 0.0))
+        if syn_indices is not None:
+            # syn_indices[i] is the synapse driven by neuron i
+            y = y.at[syn_indices_arr].add(jnp.where(spiked, syn_inc_arr, 0.0))
+        # NOTE: increment of u before or after the synapse update?
+        if synapse_step_fn is not None:
+            y, args = synapse_step_fn(ts, y, args)
+        return y, args
+    return jump_fn
+
+
+if __name__ == "__main__":
+    import jax
+    import graph_tool as gt
+    import jax.numpy as jnp
+    import diffrax as dfx
+    import matplotlib.pyplot as plt
+    from dyna.integrators import integrate_traj_hybrid_jit
+
+    ROOT_FINDER = dfx.VeryChord(rtol=3e-2, atol=1e-1)
+    SOLVER = dfx.Kvaerno4(root_finder=ROOT_FINDER, root_find_max_steps=10)
+    STEPS = 450000
+    BASE_NAME = "izh_neu"
+
+    # TEST 5: network
+
+    def network_synapse(x, u, p, t):
+        V = x[0]
+        V_pre = u
+        V_shaped = jnp.broadcast_to(V, V_pre.shape)
+        # Assumptions: p["lst_mod_t"].shape = V_pre.shape
+        # p["t_mod"].shape = (1,)
+        # t.shape = (1,)
+        # p["astr_mod"].shape = (1,)
+        time_conditions = jnp.broadcast_to(jnp.asarray(p["last_mod_t"] + p["astro_t_mod"] >= t), V_pre.shape)
+        modulation = jnp.where(time_conditions, p["astro_mod"], jnp.zeros(V_shaped.shape, dtype=V.dtype))
+        weights = jnp.asarray(p["w"]) + modulation
+        Isyn = jnp.sum(weights*(-V_shaped) / (1 + jnp.exp(-V_pre/p["k_pre"])), axis=0)
+
+        return Isyn
+
+    # Create the neuronal network
+    neur_g = gt.Graph(directed=True) # Graph of connections
+
+    # Example motiff
+    n0, n1 = neur_g.add_vertex(2)
+    neur_g.add_edge(n0, n1)  # 0 -> 1
+    neur_g.add_edge(n1, n0)  # 1 -> 0
+    # TODO: add glutammate to the neurons
+
+    def make_izh_neur(v, n):
+        pars = {
+            "w": jnp.full(n, 0.025),
+            "k_pre": 0.2,
+            "last_mod_t": jnp.full(n, -jnp.inf),
+            "astro_t_mod": 250.0,
+            "astro_mod": 2.0,
+        }
+        pars_syn = {"alpha_glu": 0.002}
+        neuron = izhikevich_neuron(synapse_fn=network_synapse, pars=pars, inputs=n)
+        synapse = glutammate_synapse(pars=pars_syn)
+        neu_syn = merge([neuron, synapse], f"izh_neu_syn_{int(v)}")
+        return neu_syn
+    
+    neur_g = wire_omogeneous_systems(neur_g, make_izh_neur)
+    neurons_sys = [neur_g.vp.system[v] for v in neur_g.vertices()]
+
+    # Add the astrocyte network:
+    astro_g = gt.Graph(directed=True)
+    astro_g.add_vertex()
+
+    # TODO: add intra astrocyte inputs
+    # TODO: the astrocytes need to know in advance
+    # How many neurons they will get glutammate
+    # One needs to modify the following function to look at the neural ensemble
+    # Associated with the astrocyte, so that has to be composed before the 
+    # astrocyte network
+
+    def make_ullah_astro(v, n):
+        pars = {
+            "c0": 2.0,
+            "c1": 0.185,
+            "v1": 6.0,
+            "v2": 0.11,
+            "v3": 2.2,
+            "v4": 0.3,
+            "v6": 0.2,
+            "k1": 0.5,
+            "k2": 1.0,
+            "k3": 0.1,
+            "k4": 1.1,
+            "d1": 0.13,
+            "d2": 1.049,
+            "d3": 0.9434,
+            "d5": 0.082,
+            "alpha": 0.8,
+            "IP3_star": 0.16,
+            "tau_ip3": 1.0 / 0.14,
+        }
+        return ullah_astrocyte(suffix=f"_{int(v)}", pars=pars)
+
+    astro_g = wire_omogeneous_systems(astro_g, make_ullah_astro)
+    astrocytes_sys = [astro_g.vp.system[v] for v in astro_g.vertices()]
+
+    neur_vertices = list(neur_g.vertices())
+
+    # Associate an astrocyte to N neurons of net_g
+    """
+    astro_neur_ratio = 1
+
+    if len(neur_vertices) != astro_neur_ratio * astro_g.num_vertices():
+        raise ValueError(
+            f"expected {astro_neur_ratio} neurons per astrocyte, got "
+            f"{len(neur_vertices)} neurons for {astro_g.num_vertices()} astrocytes")
+
+    """
+
+    neurons_by_name = {neur_g.vp.system_name[v]: v for v in neur_vertices}
+
+    # Build the ensemble
+    astro_neur_ebsemble = {}
+    for i, astro in enumerate(astro_g.vertices()):
+        # Neurons in the astrocyte ensemble
+        group = [neur_g.vertex(0)]
+        astro_neur_ebsemble[astro_g.vp.system_name[astro]] = [
+            neur_g.vp.system_name[v] for v in group]
+
+    # TODO: add glutammate input to the astrocytes
+
+    # Build the ensemble lookup (the neurons that feed it)
+    # for every ensemble proper, look at the neurons' in_neighbors 
+    # and wire their glutammate to the astrocyte if not already wired
+    # Put the combination (in.name, glut, astro.name, glut) in a connectome list
+    # TODO: remove duplicates
+    astro_neur_connections = []
+    for astro_name, post_names in astro_neur_ebsemble.items():
+        # unique presynaptic neurons of this ensemble, in a stable order
+        pre_names = list(dict.fromkeys(
+            neur_g.vp.system_name[pre]
+            for post in post_names
+            for pre in neurons_by_name[post].in_neighbors()
+        ))
+        astro_neur_connections += [
+            (pre, "glutammate_synapse." + GLUTAMMATE_VAR, astro_name, f"{GLUTAMMATE_VAR}_{k}")
+            for k, pre in enumerate(pre_names)
+        ]
+
+    network = merge_graphs(neur_g, astro_g, astro_neur_connections)
+    izh_net = CompositeSystem("izh_ecc_net", neurons_sys + astrocytes_sys, network)
+    print(izh_net)
+
+    # Build the update function
+
+    # Build the aligned dictionary
+    astro_update_idx = {}
+    for (astro, neurons) in astro_neur_ebsemble.items():
+        input_neur_idx = {}
+        for neuron in neurons:
+            presyn_neur_slices = izh_net._subsys_wired_inputs[neuron].values()
+            input_neur_idx[neuron] = jnp.concatenate([jnp.arange(lo, hi, dtype=jnp.int32) for lo, hi in presyn_neur_slices])
+        
+        astro_update_idx.update({astro: input_neur_idx})
+
+    ca_idx = jnp.array(
+        [izh_net.state_slice(f"{a}.{CA_VAR}")[0] for a in astro_update_idx], dtype=int
+    )
+
+    def syn_update(ts, y, args):
+        triggered = y[ca_idx] > ca_thr
+        params = dict(args)
+
+        for flag, per_neuron in zip(triggered, astro_update_idx.values()):
+            for post, idx in per_neuron.items():
+                p = params[post]
+                old = p["last_mod_t"]
+                new = old.at[idx].set(jnp.where(flag, ts, old[idx]))
+                params[post] = {**p, "last_mod_t": new}
+
+        return y, params
+
+    # Requirements: the current Jglu is activated only if
+    # More than F% of the neurons connected to the astrocyte fired
+    # In the past tau
+
+    # Condition: #mean(G > Gth) - F% (time independent)
+    # Jump: modify the parameter T_in of Jglu in the astrocyte To condition_t
+
+    # But then the network is "free" so long as we 
+    # do the wiring in a reasonable manner
+    # God was I wrong

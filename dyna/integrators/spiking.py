@@ -45,7 +45,7 @@ def make_spike_jump(
         )
         y = y.at[voltage_indices_arr].set(jnp.where(spiked, v_reset_arr, v))
         if synapse_step_fn is not None:
-            y, args = synapse_step_fn(ts, y, args)
+            y, args = synapse_step_fn(ts, y, args, event_mask)
         return y, args
 
     return jump_fn

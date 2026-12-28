@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import warnings
 from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple, Union
+from fnmatch import fnmatchcase
 
 import numpy as np
 import jax.numpy as jnp
@@ -492,45 +493,130 @@ def build_graph(subsystems: Sequence[DynamicalSystem] | Sequence[str],
     wired connection. `edges` is a list of
         (src_system_name, src_output_var, dst_system_name, dst_input_var)
     tuples. Vertex property 'system_name' and edge property 'mapping'
-    (a (src_var, dst_var) tuple) carry the wiring information.
+    (a list of (src_var, dst_var) tuple) carry the wiring information.
     """
     g = gt.Graph(directed=True)
     name_prop = g.new_vertex_property("object")
     vertex_of = {}
-    names_seen = set()
 
-    subs_name = [s.name for s in subsystems] if isinstance(subsystems[0], DynamicalSystem) else subsystems
+    subs_name = [s.name if isinstance(s, DynamicalSystem) else s for s in subsystems]    
     for name in subs_name:
-        if name in names_seen:
+        if name in vertex_of:
             raise ValueError(f"duplicate subsystem name '{name}'")
-        names_seen.add(name)
         v = g.add_vertex()
         name_prop[v] = name
         vertex_of[name] = v
     g.vertex_properties["system_name"] = name_prop
 
-    # Property that holds the links as a lsit of tuple (src, dest)
+    # Property that holds the links as a list of tuple (src, dest)
     mapping_prop = g.new_edge_property("object")
-    for (src_name, src_var, dst_name, dst_var) in edges:
+    for src_name, src_var, dst_name, dst_var in edges:
         if src_name not in vertex_of:
             raise ValueError(f"unknown source system '{src_name}' in edge list")
         if dst_name not in vertex_of:
             raise ValueError(f"unknown destination system '{dst_name}' in edge list")
-        e = g.add_edge(vertex_of[src_name], vertex_of[dst_name])
 
-        # Create new link if the edge property was empty
-        current = mapping_prop[e]
-        if current is None:
-            mapping_prop[e] = [(src_var, dst_var)]
-        # Add the link to the list property 
-        elif isinstance(current, list):
-            mapping_prop[e] = current + [(src_var, dst_var)]
-        else:
-            raise TypeError(f"Edge property has an unexpected type: {type(current)}")
+        u, v = vertex_of[src_name], vertex_of[dst_name]
+        e = g.edge(u, v)          # None if there's no u -> v edge yet
+        if e is None:
+            e = g.add_edge(u, v)
+            mapping_prop[e] = []
+        mapping_prop[e] = mapping_prop[e] + [(src_var, dst_var)]
 
     g.edge_properties["mapping"] = mapping_prop
     return g
 
+
+def wire_omogeneous_systems(
+    g: "gt.Graph",
+    make_system: Callable[[Any, int], "DynamicalSystem"],
+    output_indices: Sequence[int] = (0,),
+    ) -> "gt.Graph":
+    """
+    Attach one system to each vertex of g and wire them along its edges.
+    Every system must have a number of omogenous inupts at the start of its
+    input_vars, ordered as they are declared.
+
+    make_system(v, n_inputs) must return a system with `name`, `outputs`
+    and at least n_inputs `input_vars`. Modifies g in place and returns it.
+    """
+    system_prop = g.new_vertex_property("object")
+    name_prop = g.new_vertex_property("string")
+    mapping_prop = g.new_edge_property("object")
+
+    # Create all systems first: edges may come from higher-index vertices
+    names = set()
+    for v in g.vertices():
+        system = make_system(v, v.in_degree())
+        if system.name in names:
+            raise ValueError(f"duplicate system name '{system.name}'")
+        names.add(system.name)
+        system_prop[v] = system
+        name_prop[v] = system.name
+
+    # The k-th incoming edge drives the k-th input variable
+    # NOTE: for behaviour to be consistent regardless of the order
+    # the input variables must enter omogeneously in the system function
+    for v in g.vertices():
+        post = system_prop[v]
+        K = v.in_degree()
+        for k, e in enumerate(v.in_edges()):
+            pre = system_prop[e.source()]
+            mapping_prop[e] = [
+                (pre.outputs[out], post.input_vars[j * K + k].name)
+                for j, out in enumerate(output_indices)
+            ]
+    
+    g.vp["system"] = system_prop
+    g.vp["system_name"] = name_prop
+    g.ep["mapping"] = mapping_prop
+    return g
+
+
+def merge_graphs(g1: "gt.Graph", g2: "gt.Graph", connections=()) -> "gt.Graph":
+    """
+    Disjoint union of two wired graphs, plus optional new connections given as
+    (src_system, src_var, dst_system, dst_var). The inputs are not modified;
+    system objects are shared with them, not copied.
+    """
+    g = gt.Graph(directed=True)
+    g.vp["system"] = g.new_vertex_property("object")
+    g.vp["system_name"] = g.new_vertex_property("string")
+    g.ep["mapping"] = g.new_edge_property("object")
+
+    vertex_of = {}
+    wired = set()  # (dst_system, dst_var)
+
+    for source in (g1, g2):
+        new_vertex = {}
+        for v in source.vertices():
+            name = source.vp.system_name[v]
+            if name in vertex_of:
+                raise ValueError(f"duplicate system name '{name}'")
+            u = g.add_vertex()
+            g.vp.system[u] = source.vp.system[v]
+            g.vp.system_name[u] = name
+            new_vertex[int(v)] = vertex_of[name] = u
+
+        for e in source.edges():
+            src = new_vertex[int(e.source())]
+            dst = new_vertex[int(e.target())]
+            new_e = g.add_edge(src, dst)
+            pairs = list(source.ep.mapping[e] or [])
+            g.ep.mapping[new_e] = pairs
+            wired.update((g.vp.system_name[dst], d) for _, d in pairs)
+
+    for src_name, src_var, dst_name, dst_var in connections:
+        for name in (src_name, dst_name):
+            if name not in vertex_of:
+                raise ValueError(f"unknown system '{name}'")
+        if (dst_name, dst_var) in wired:
+            raise ValueError(f"'{dst_name}.{dst_var}' is wired more than once")
+        wired.add((dst_name, dst_var))
+        e = g.add_edge(vertex_of[src_name], vertex_of[dst_name])
+        g.ep.mapping[e] = [(src_var, dst_var)]
+
+    return g
 
 # --------------------------------------------------------------------------
 # CompositeSystem
@@ -623,13 +709,23 @@ class CompositeSystem(DynamicalSystem):
         # this composite's own exposed input_vars, in subsystem/var order.
         free_ranges: List[Tuple[int, int]] = []
         input_vars: List[VarSpec] = []
+        # Subsystem variable slices, for bookeeping
+        # Kept in a flat dict, to see if this is a good desing
+        # NOTE: at this level a nested CompositeSystem is not explored
+        # To me this makes sense
+        subsys_wired_inputs = {}
         for s in self.subsystems:
+            wired_inputs = {}
             for v in s.input_vars:
                 lo, hi = s.input_slice(v.name)
                 slot0 = input_offset[s.name] + lo
                 if slot0 not in covered_dst:
                     free_ranges.append((slot0, slot0 + v.size))
                     input_vars.append(VarSpec(f"{s.name}.{v.name}", v.size))
+                else:
+                    wired_inputs.update({v.name: (lo, hi)})
+            if wired_inputs:
+                subsys_wired_inputs[s.name] = wired_inputs
 
         free_slot_indices = (
             np.concatenate([np.arange(a, b) for a, b in free_ranges])
@@ -652,6 +748,7 @@ class CompositeSystem(DynamicalSystem):
         self._state_offset = state_offset
         self._input_offset = input_offset
         self._G = jnp.asarray(G)
+        self._subsys_wired_inputs = subsys_wired_inputs
         self._free_slot_indices = jnp.asarray(free_slot_indices, dtype=jnp.int32)
 
         super().__init__(
@@ -668,13 +765,16 @@ class CompositeSystem(DynamicalSystem):
         """The full (length-M) per-subsystem input vector, after wiring: free
         slots filled from `u_free`, wired slots gathered from `x_global`."""
         u_ext_full = jnp.zeros((self._M,), dtype=x_global.dtype).at[self._free_slot_indices].set(u_free)
-        augmented = jnp.concatenate([x_global, u_ext_full])
+        augmented = jnp.hstack([x_global, u_ext_full])
         return augmented[self._G]
 
     def _slice_for(self, s: DynamicalSystem, x_global: jnp.ndarray, eff_u: jnp.ndarray,
                     params: Dict[str, Any]) -> Tuple[jnp.ndarray, jnp.ndarray, Any]:
         """(xi, ui, pi) for one immediate subsystem `s`, sliced out of the
         composite's global state/effective-input/params."""
+        x_global = jnp.atleast_1d(x_global)
+        eff_u = jnp.atleast_1d(eff_u)
+
         x0 = self._state_offset[s.name]
         x1 = x0 + s.state_size
         u0 = self._input_offset[s.name]
@@ -687,7 +787,8 @@ class CompositeSystem(DynamicalSystem):
         eff_u = self._effective_inputs(x_global, u_free)
         dxs = []
         # This is the meat:
-        # The indexes, both of the state and of the inputs, are necessary to properly pass the variables to the single subsystems
+        # The indexes, both of the state and of the inputs, are necessary 
+        # to properly pass the variables to the single subsystems
         for s in self.subsystems:
             xi, ui, pi = self._slice_for(s, x_global, eff_u, params)
             dxs.append(s(xi, ui, pi, t)) # this uses the __call__ of the subsystem; should it use s.fn instead? I think not
@@ -803,6 +904,54 @@ class CompositeSystem(DynamicalSystem):
         s = self._sys_by_name[sys_name]
         a = self._state_offset[sys_name]
         return x_global[a:a + s.state_size]
+
+    # Aligned idx of state variables, independently of anything else
+    # Compatible with vector variables, you can use the range of slice structure
+    # To select for single components
+    def subsystem_state_idx(self, system_pattern="*", var_pattern="*"):
+        """
+        Global indices of the states whose owning system and variable names match.
+        Returns (names, indices), both in state order.
+        """
+        names, indices = [], []
+        for s in self.subsystems:
+            if isinstance(s, CompositeSystem):
+                sub_names, _ = s.subsystem_state_idx(system_pattern, var_pattern)
+            elif fnmatchcase(s.name, system_pattern):
+                sub_names = [v.name for v in s.state_vars
+                            if fnmatchcase(v.name, var_pattern)]
+            else:
+                continue
+
+            for sub_name in sub_names:
+                full_name = f"{s.name}.{sub_name}"
+                names.append(full_name)
+                indices += range(*self.state_slice(full_name))
+
+        return names, jnp.asarray(indices, dtype=int)
+
+    def subsystem_input_idx(self, system_pattern="*", var_pattern="*"):
+        """
+        Global indices of the originally unwired (all) inputs whose owning system and variable names match.
+        Returns (names, indices), both in state order.
+        """
+        names, indices = [], []
+        for s in self.subsystems:
+            if isinstance(s, CompositeSystem):
+                sub_names, _ = s.subsystem_input_idx(system_pattern, var_pattern)
+            elif fnmatchcase(s.name, system_pattern):
+                sub_names = [v.name for v in s.input_vars
+                            if fnmatchcase(v.name, var_pattern)]
+            else:
+                continue
+
+            for sub_name in sub_names:
+                full_name = f"{s.name}.{sub_name}"
+                names.append(full_name)
+                # TODO: fix
+                indices += range(*self._subsys_input_slice(full_name))
+
+        return names, jnp.asarray(indices, dtype=int)
 
     def autonomize(
         self,

@@ -1,8 +1,8 @@
-from dyna.dynsys import VarSpec, DynamicalSystem, connect, merge
+from dyna.dynsys import VarSpec, DynamicalSystem, CompositeSystem, connect, merge, wire_omogeneous_systems
 from dyna.integrators import make_threshold_condition
 
 
-def izhikevich_neuron(name="", suffix="", ext_current_fn=None, synapse_fn=None, pars=None):
+def izhikevich_neuron(name="", suffix="", ext_current_fn=None, synapse_fn=None, pars=None, inputs=1):
     name = name or "izhikevich_neuron"
     name += suffix
 
@@ -26,9 +26,12 @@ def izhikevich_neuron(name="", suffix="", ext_current_fn=None, synapse_fn=None, 
         dU = p["a"]*(p["b"]*V - U)
         return jnp.stack([dV, dU])
 
+    ins = [VarSpec(f"V_pre_{i}") for i in range(inputs)]
+    inj_current = VarSpec("Iext")
+
     return DynamicalSystem(name=name, state_vars=[VarSpec("V"), VarSpec("U")],
                            fn=func,
-                           input_vars=[VarSpec("V_pre")], outputs=["V"],
+                           input_vars=ins, outputs=["V"],
                            params=pars, domain="continuous")
 
 def glutammate_synapse(name="", suffix="", pars=None):
@@ -66,10 +69,8 @@ def izhikevich_spike(voltage_indices, aux_indices, v_reset, aux_inc, threshold=3
         margins = threshold_arr - v
         # This prevents in principle simultaneous events
         # One can enable them by eliminating the second condition
-        spiked = jnp.logical_and(
-            margins <= jnp.asarray(1e-6, dtype=v.dtype),
-            margins == jnp.min(margins), 
-        )
+        spiked = margins == jnp.min(margins)
+
         # NOTE: this works only until voltage, aux and synapse variables are aligned
         y = y.at[voltage_indices_arr].set(jnp.where(spiked, v_reset_arr, v))
         y = y.at[aux_indices_arr].add(jnp.where(spiked, aux_inc_arr, 0.0))
@@ -85,12 +86,15 @@ def izhikevich_spike(voltage_indices, aux_indices, v_reset, aux_inc, threshold=3
 
 if __name__ == "__main__":
     import jax
+    import graph_tool as gt
     import jax.numpy as jnp
     import diffrax as dfx
     import matplotlib.pyplot as plt
     from dyna.integrators import integrate_traj_hybrid_jit
 
-
+    ROOT_FINDER = dfx.VeryChord(rtol=3e-2, atol=1e-1)
+    SOLVER = dfx.Kvaerno4(root_finder=ROOT_FINDER, root_find_max_steps=10)
+    STEPS = 450000
     BASE_NAME = "izh_neu"
 
     # TEST 1: Single izhikevich neuron
@@ -100,7 +104,7 @@ if __name__ == "__main__":
 
     # TODO: for a big network I need big dict
     # Not ideal
-    # Better solution (until proven otherwise): dictionary has a weight array (check ordering of the connections)
+    # Better solution (until proven otherwise): dictionary has a last event time array (check ordering of the connections)
     def synapse(x, u, p, t):
         V = x[0]
         V_pre = u[0]
@@ -124,8 +128,9 @@ if __name__ == "__main__":
     y0=jnp.array([-80, -10.0]),
     args=None,
     t0=0,
-    t1=1255,
-    n_intervals=150000)
+    t1=655,
+    n_intervals=STEPS,
+    solver=SOLVER)
 
     plt.plot(ts, ys.transpose()[0])
     plt.plot(ts, ys.transpose()[1])
@@ -156,7 +161,8 @@ if __name__ == "__main__":
     args=None,
     t0=0,
     t1=655,
-    n_intervals=150000)
+    n_intervals=STEPS,
+    solver=SOLVER)
 
     plt.plot(ts, ys.transpose()[0])
     plt.plot(ts, ys.transpose()[1])
@@ -183,7 +189,9 @@ if __name__ == "__main__":
     args=None,
     t0=0,
     t1=455,
-    n_intervals=150000)
+    n_intervals=STEPS,
+    solver=SOLVER)
+
 
     plt.plot(ts, ys.transpose()[0])
     plt.plot(ts, ys.transpose()[1])
@@ -206,14 +214,55 @@ if __name__ == "__main__":
     args=izh_neu_syn.default_params,
     t0=0,
     t1=455,
-    n_intervals=150000)
+    n_intervals=STEPS,
+    solver=SOLVER)
 
     plt.plot(ts, ys.transpose()[0])
     plt.plot(ts, ys.transpose()[1])
     plt.plot(ts, ys.transpose()[2])
     plt.show()
 
+
     # TEST 5: network
+
+    def network_synapse(x, u, p, t):
+        V = x[0]
+        V_pre = u
+        V_shaped = jnp.broadcast_to(V, V_pre.shape)
+        # Assumptions: p["lst_mod_t"].shape = V_pre.shape
+        # p["t_mod"].shape = (1,)
+        # t.shape = (1,)
+        # p["astr_mod"].shape = (1,)
+        time_conditions = jnp.broadcast_to(jnp.asarray(p["last_mod_t"] + p["astro_t_mod"] >= t), V_pre.shape)
+        modulation = jnp.where(time_conditions, p["astro_mod"], jnp.zeros(V_shaped.shape, dtype=V.dtype))
+        weights = jnp.asarray(p["w"]) + modulation
+        Isyn = jnp.sum(weights*(-V_shaped) / (1 + jnp.exp(-V_pre/p["k_pre"])), axis=0)
+
+        return Isyn
+
+    net_g = gt.Graph(directed=True) # Graph of connections
+
+    def make_izh(v, n):
+        pars = {
+            "w": jnp.full(n, 0.025),
+            "k_pre": 0.2,
+            "last_mod_t": jnp.full(n, -jnp.inf),
+            "astro_t_mod": 250.0,
+            "astro_mod": 2.0,
+        }
+        return izhikevich_neuron(suffix=f"_{int(v)}", synapse_fn=network_synapse, pars=pars, inputs=n)
+    
+    net_g = wire_omogeneous_systems(net_g, make_izh)
+
+    print(net_g.vp["system"])
+    izh_net = CompositeSystem("izh_ecc_net", list(net_g.properties.system))
+        
+    # Neurons network (pre_neuron, post_neuron)
+    # Need to wire the specific variables (easy for output, need explicit index for input)
+    # Astrocyte network (astrocyte, synapse (edge of precedent graph))
+
+    # Output: {astro_ca_idx: [(post_neuron, input_idx), ...], ...}
+
 
     # Requirements: the current Jglu is activated only if
     # More than F% of the neurons connected to the astrocyte fired
@@ -224,12 +273,6 @@ if __name__ == "__main__":
 
     # But then the network is "free" so long as we 
     # do the wiring in a reasonable manner 
-
-    # Neurons network (pre_neuron, post_neuron)
-    # Need to wire the specific variables (easy for output, need explicit index for input)
-    # Astrocyte network (astrocyte, synapse (edge of precedent graph))
-
-    # Output: {astro_ca_idx: [(post_neuron, input_idx), ...], ...}
 
     def syn_update(ts, y, args: dict):
         s = args[izh_syn.name]

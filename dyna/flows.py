@@ -34,9 +34,9 @@ def hamiltonian_flow(H):
 
 def izhikievich(t, z, params):
 
-    a = params.get('a', 1.0)
-    b = params.get('b', 0.25)
-    c = params.get('c', 2)
+    a = params.get('a', 0.02)
+    b = params.get('b', 0.2)
+    c = params.get('c', -50.0)
     d = params.get('d', 2)
     I = 0
 
@@ -44,14 +44,10 @@ def izhikievich(t, z, params):
 
     v, u = z
 
-    ushape = u.shape
-    vshape = v.shape
-    v = v.unravel()
-    u = u.unravel()
     if v >= 30:
         v = c
         u = u+d
-    dv = 0.04*(c**2) + 5*v + 140 - u + I
+    dv = 0.04*(v**2) + 5*v + 140 - u + I
     du = a*(b*v - u)
 
     return jnp.array([du, dv])
@@ -215,6 +211,10 @@ def hodgkin_huxley(
 
 if __name__ == "__main__":
     from dyna.analysis import phase_portrait_2d
+
+    FLOW = samelson_flow
+    PARAMS = {"a": 0.02, "b": 0.2, "c": -50.0, "d": 2}
+    Z0 = jnp.array([-jnp.pi/2, 0])
     # Test plot to see if the map is correct
     # it is :,)
     samelsons_pars = {
@@ -243,10 +243,10 @@ if __name__ == "__main__":
     # 0: no type back and forth bewteen numpy/others, all in jax
 
     # 1: Function (args argument will be passed via diffeqsolve "args")
-    rhs = lambda t, z, args: samelson_flow(t, z, args)
+    rhs = FLOW
 
     # 2: Initial condition
-    z0 = jnp.array([-jnp.pi/2, 0])
+    z0 = Z0
 
     # 3: solver
     solver = dfx.Kvaerno5()

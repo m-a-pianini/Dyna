@@ -6,6 +6,9 @@ AUX_VAR = "U"
 GLUTAMMATE_VAR = "G"
 CA_VAR = "Ca"
 
+
+MS_TO_S = 1e-3
+
 def izhikevich_neuron(name="", suffix="", ext_current_fn=None, synapse_fn=None, pars=None, inputs=1):
     name = name or "izhikevich_neuron"
     name += suffix
@@ -68,7 +71,7 @@ def ullah_astrocyte(name="", suffix="", pars=None, Jglu_fn=None, glu_inputs=1):
         dCa = J_ER - J_pump + J_leak + J_in - J_out + J_Gca
         dh = p["a2"] * (p["d2"] * (IP3 + p["d1"]) / (IP3 + p["d3"]) * (1 - h) - Ca * h)
         dIP3 = (p["IP3_star"] - IP3) / p["tau_ip3"] + J_PLC + Jglu(x, u, p, t) + J_Gip3
-        return jnp.stack([dCa, dh, dIP3])
+        return MS_TO_S * jnp.stack([dCa, dh, dIP3])
 
     glu_vars = [VarSpec(GLUTAMMATE_VAR + f"_{i}") for i in range(glu_inputs)]
 
@@ -91,41 +94,48 @@ def glutammate_synapse(name="", suffix="", pars=None):
                            fn=func, outputs=[GLUTAMMATE_VAR],
                            params=pars, domain="continuous")
 
-def izhikevich_threshold(voltage_indices, threshold=30.0):
-    fn = make_threshold_condition(voltage_indices, threshold)
-    return fn
 
-def astro_network_spike(voltage_indices, aux_indices, v_reset, aux_inc, threshold=30.0, 
-                     syn_indices=None, syn_inc=0.0, synapse_step_fn=None):
+def astro_network_spike(voltage_indices, aux_indices, syn_glut_indices, ca_indices, astro_dict,
+                        v_reset, aux_inc, syn_inc, v_threshold=30.0, ca_threshold=0.15,
+                        synapse_step_fn=None):
 
+    # Voltage spike conditions
     voltage_indices_arr = jnp.asarray(voltage_indices, dtype=int)
     aux_indices_arr = jnp.asarray(aux_indices, dtype=int)
+    glut_indices_arr = jnp.asarray(syn_glut_indices, dtype=int)
 
-    threshold_arr = jnp.broadcast_to(jnp.asarray(threshold, dtype=jnp.float64), voltage_indices_arr.shape)
+    v_threshold_arr = jnp.broadcast_to(jnp.asarray(v_threshold, dtype=jnp.float64), voltage_indices_arr.shape)
+
     v_reset_arr = jnp.broadcast_to(jnp.asarray(v_reset, dtype=jnp.float64), voltage_indices_arr.shape)
     aux_inc_arr = jnp.broadcast_to(jnp.asarray(aux_inc, dtype=jnp.float64), aux_indices_arr.shape)
+    syn_inc_arr = jnp.broadcast_to(jnp.asarray(syn_inc, dtype=jnp.float64), glut_indices_arr.shape)
 
-    if syn_indices is not None:
-        syn_indices_arr = jnp.asarray(syn_indices)
-        syn_inc_arr = jnp.broadcast_to(jnp.asarray(syn_inc, dtype=jnp.float64), syn_indices_arr.shape)
+    # Astrocyte condition
+    ca_indices_arr = jnp.asarray(ca_indices, dtype=int)
+    ca_threshold_arr = jnp.broadcast_to(jnp.asarray(ca_threshold, dtype=jnp.float64), ca_indices_arr.shape)
 
     def jump_fn(ts, y, args, event_mask):
         v = y[voltage_indices_arr]
-        margins = threshold_arr - v
+        v_margins = v_threshold_arr - v
         # This prevents in principle simultaneous events
         # One can enable them by eliminating the second condition
-        spiked = margins == jnp.min(margins)
+        v_spiked = jnp.logical_and(v_margins == jnp.min(v_margins), event_mask["voltage"])
 
         # NOTE: this works only until voltage, aux and synapse variables are aligned
-        y = y.at[voltage_indices_arr].set(jnp.where(spiked, v_reset_arr, v))
-        y = y.at[aux_indices_arr].add(jnp.where(spiked, aux_inc_arr, 0.0))
-        if syn_indices is not None:
-            # syn_indices[i] is the synapse driven by neuron i
-            y = y.at[syn_indices_arr].add(jnp.where(spiked, syn_inc_arr, 0.0))
-        # NOTE: increment of u before or after the synapse update?
-        if synapse_step_fn is not None:
-            y, args = synapse_step_fn(ts, y, args)
-        return y, args
+        y = y.at[voltage_indices_arr].set(jnp.where(v_spiked, v_reset_arr, v))
+        y = y.at[aux_indices_arr].add(jnp.where(v_spiked, aux_inc_arr, 0.0))
+        y = y.at[glut_indices_arr].add(jnp.where(v_spiked, syn_inc_arr, 0.0))
+
+        # Astrocyte parameters update
+        params = dict(args)
+        for flag, per_neuron in zip(event_mask["calcium"], astro_dict.values()):
+            for post, idx in per_neuron.items():
+                p = params[post]
+                old = p["last_mod_t"]
+                new = old.at[idx].set(jnp.where(flag, ts, old[idx]))
+                params[post] = {**p, "last_mod_t": new}
+
+        return y, params
     return jump_fn
 
 
@@ -144,14 +154,13 @@ if __name__ == "__main__":
 
     # TEST 5: network
 
-    def network_synapse(x, u, p, t):
+    def gordleeva_synapse(x, u, p, t):
         V = x[0]
         V_pre = u
         V_shaped = jnp.broadcast_to(V, V_pre.shape)
         # Assumptions: p["lst_mod_t"].shape = V_pre.shape
-        # p["t_mod"].shape = (1,)
-        # t.shape = (1,)
-        # p["astr_mod"].shape = (1,)
+        # p["t_mod"].shape = ()
+        # p["astr_mod"].shape = ()
         time_conditions = jnp.broadcast_to(jnp.asarray(p["last_mod_t"] + p["astro_t_mod"] >= t), V_pre.shape)
         modulation = jnp.where(time_conditions, p["astro_mod"], jnp.zeros(V_shaped.shape, dtype=V.dtype))
         weights = jnp.asarray(p["w"]) + modulation
@@ -177,7 +186,7 @@ if __name__ == "__main__":
             "astro_mod": 2.0,
         }
         pars_syn = {"alpha_glu": 0.002}
-        neuron = izhikevich_neuron(synapse_fn=network_synapse, pars=pars, inputs=n)
+        neuron = izhikevich_neuron(synapse_fn=gordleeva_synapse, pars=pars, inputs=n)
         synapse = glutammate_synapse(pars=pars_syn)
         neu_syn = merge([neuron, synapse], f"izh_neu_syn_{int(v)}")
         return neu_syn
@@ -191,7 +200,7 @@ if __name__ == "__main__":
 
     # TODO: add intra astrocyte inputs
     # TODO: the astrocytes need to know in advance
-    # How many neurons they will get glutammate
+    # How many neurons they will get glutammate from
     # One needs to modify the following function to look at the neural ensemble
     # Associated with the astrocyte, so that has to be composed before the 
     # astrocyte network
@@ -232,7 +241,6 @@ if __name__ == "__main__":
         raise ValueError(
             f"expected {astro_neur_ratio} neurons per astrocyte, got "
             f"{len(neur_vertices)} neurons for {astro_g.num_vertices()} astrocytes")
-
     """
 
     neurons_by_name = {neur_g.vp.system_name[v]: v for v in neur_vertices}
@@ -271,32 +279,40 @@ if __name__ == "__main__":
 
     # Build the update function
 
-    # Build the aligned dictionary
-    astro_update_idx = {}
+    # 1: Build the aligned dictionary
+    astro_update_dict = {}
     for (astro, neurons) in astro_neur_ebsemble.items():
         input_neur_idx = {}
         for neuron in neurons:
             presyn_neur_slices = izh_net._subsys_wired_inputs[neuron].values()
             input_neur_idx[neuron] = jnp.concatenate([jnp.arange(lo, hi, dtype=jnp.int32) for lo, hi in presyn_neur_slices])
         
-        astro_update_idx.update({astro: input_neur_idx})
+        astro_update_dict.update({astro: input_neur_idx})
 
-    ca_idx = jnp.array(
-        [izh_net.state_slice(f"{a}.{CA_VAR}")[0] for a in astro_update_idx], dtype=int
-    )
+    ca_indices = jnp.array([izh_net.state_slice(f"{a}.{CA_VAR}")[0] for a in astro_update_dict], dtype=int)
 
-    def syn_update(ts, y, args):
-        triggered = y[ca_idx] > ca_thr
-        params = dict(args)
+    # 2: build the condition functions
+    # This one needs to differentiate between all of calcium indexes
+    # I'm starting to hate my life
+    def make_ca_cond(index, threshold):
+        def cond(t, y, args, **kwargs):
+            return threshold - y[index]
+        return cond
 
-        for flag, per_neuron in zip(triggered, astro_update_idx.values()):
-            for post, idx in per_neuron.items():
-                p = params[post]
-                old = p["last_mod_t"]
-                new = old.at[idx].set(jnp.where(flag, ts, old[idx]))
-                params[post] = {**p, "last_mod_t": new}
+    def voltage_cond(voltage_indices, threshold):
+        voltage_indices_arr = jnp.asarray(voltage_indices)
+        threshold_arr = jnp.broadcast_to(jnp.asarray(threshold, dtype=jnp.float64), voltage_indices_arr.shape)
 
-        return y, params
+        def cond_fn(t, y, args, **kwargs):
+            v = y[voltage_indices_arr]
+            return jnp.min(threshold_arr - v)
+
+        return cond_fn
+
+    cond_fn = {
+        "voltage": voltage_cond,
+        "calcium": [make_ca_cond(int(i), ca_threshold) for i in ca_indices],
+    }
 
     # Requirements: the current Jglu is activated only if
     # More than F% of the neurons connected to the astrocyte fired

@@ -908,50 +908,54 @@ class CompositeSystem(DynamicalSystem):
     # Aligned idx of state variables, independently of anything else
     # Compatible with vector variables, you can use the range of slice structure
     # To select for single components
+    def _matches(self, full_name, system_pattern, var_pattern):
+        """
+        Check a qualified name such as 'izh_neu_syn_1.synapse.G' against two
+        fnmatch patterns: one for the system path, one for the variable.
+
+        A system_pattern without dots may match any level of the path.
+        A dotted one is compared with the whole path, level by level.
+
+            "*izh_neu*"          everything in or under a matching system
+            "synapse"            every system named exactly synapse
+            "*izh_neu*.synapse"  synapse directly inside a top-level match
+
+        System and variable names must not contain dots.
+        """
+        path, _, var = full_name.rpartition(".")
+        parts = path.split(".")
+        if "." in system_pattern:
+            patterns = system_pattern.split(".")
+            system_ok = len(parts) == len(patterns) and all(
+                map(fnmatchcase, parts, patterns))
+        else:
+            system_ok = any(fnmatchcase(p, system_pattern) for p in parts)
+        return system_ok and fnmatchcase(var, var_pattern)
+    
     def subsystem_state_idx(self, system_pattern="*", var_pattern="*"):
-        """
-        Global indices of the states whose owning system and variable names match.
-        Returns (names, indices), both in state order.
-        """
-        names, indices = [], []
-        for s in self.subsystems:
-            if isinstance(s, CompositeSystem):
-                sub_names, _ = s.subsystem_state_idx(system_pattern, var_pattern)
-            elif fnmatchcase(s.name, system_pattern):
-                sub_names = [v.name for v in s.state_vars
-                            if fnmatchcase(v.name, var_pattern)]
-            else:
-                continue
-
-            for sub_name in sub_names:
-                full_name = f"{s.name}.{sub_name}"
-                names.append(full_name)
-                indices += range(*self.state_slice(full_name))
-
-        return names, jnp.asarray(indices, dtype=int)
+        """See `_matches` for the pattern rules."""
+        return {
+            v.name: jnp.arange(*self.state_slice(v.name), dtype=int)
+            for v in self.state_vars
+            if self._matches(v.name, system_pattern, var_pattern)
+        }
 
     def subsystem_input_idx(self, system_pattern="*", var_pattern="*"):
         """
-        Global indices of the originally unwired (all) inputs whose owning system and variable names match.
-        Returns (names, indices), both in state order.
+        {qualified_name: indices into the full input vector (size self._M)} for
+        all matching inputs of the subsystems, wired or not.
+
+        See `_matches` for the pattern rules.
         """
-        names, indices = [], []
+        result = {}
         for s in self.subsystems:
-            if isinstance(s, CompositeSystem):
-                sub_names, _ = s.subsystem_input_idx(system_pattern, var_pattern)
-            elif fnmatchcase(s.name, system_pattern):
-                sub_names = [v.name for v in s.input_vars
-                            if fnmatchcase(v.name, var_pattern)]
-            else:
-                continue
-
-            for sub_name in sub_names:
-                full_name = f"{s.name}.{sub_name}"
-                names.append(full_name)
-                # TODO: fix
-                indices += range(*self._subsys_input_slice(full_name))
-
-        return names, jnp.asarray(indices, dtype=int)
+            offset = self._input_offset[s.name]
+            for v in s.input_vars:
+                full_name = f"{s.name}.{v.name}"
+                if self._matches(full_name, system_pattern, var_pattern):
+                    lo, hi = s.input_slice(v.name)
+                    result[full_name] = jnp.arange(offset + lo, offset + hi, dtype=int)
+        return result
 
     def autonomize(
         self,

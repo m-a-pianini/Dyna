@@ -261,12 +261,44 @@ def integrate_hybrid(
 _EVENT_OCCURRED = getattr(getattr(dfx, "RESULTS", None), "event_occurred", None)
 
 
+# Helper functions for freezing structures to jitc compile
+
+def freeze_kwargs(kwargs):
+    """Dict -> hashable tuple of (name, value) pairs, independent of order."""
+    items = tuple(sorted((kwargs or {}).items()))
+    try:
+        hash(items)
+    except TypeError as err:
+        raise TypeError(f"diffeqsolve_kwargs has an unhashable value: {err}") from err
+    return items
+
+def freeze_tree(tree):
+    leaves, treedef = jax.tree_util.tree_flatten(tree)
+    return treedef, tuple(leaves)
+
+def thaw_tree(frozen):
+    treedef, leaves = frozen
+    return jax.tree_util.tree_unflatten(treedef, leaves)
+
+# Full trajectory routine, wrapped on for kwargs management
 # TODO: add direction arg
-# TODO: idea to simplify this routine
+
+def integrate_traj_hybrid_jit(
+    system, cond_fn, jump_fn, y0, args, t0, t1, n_intervals,
+    solver=None, root_finder=None, **diffeqsolve_kwargs,
+):
+    return _integrate_traj_hybrid(
+        system=system, cond_fn=freeze_tree(cond_fn), jump_fn=jump_fn,
+        y0=y0, args=args, t0=t0, t1=t1, n_intervals=n_intervals,
+        solver=solver, root_finder=root_finder,
+        frozen_kwargs=freeze_kwargs(diffeqsolve_kwargs),
+    )
+
 # Use the integrate_hybrid_jit with a saveat or a fixed size array, so the output shape is known at compile
 # only thing is to manage events
-@partial(jax.jit, static_argnames=("system", "cond_fn", "jump_fn", "solver", "n_intervals"))
-def integrate_traj_hybrid_jit(
+@partial(jax.jit, static_argnames=("system", "cond_fn", "jump_fn", "solver", "root_finder", "n_intervals", "frozen_kwargs"))
+#@eqx.filter_jit
+def _integrate_traj_hybrid(
     system: Union[DynamicalSystem, FlowFn],
     cond_fn: CondFn,
     jump_fn: JumpFn,
@@ -277,12 +309,13 @@ def integrate_traj_hybrid_jit(
     n_intervals: int,
     solver: Optional["dfx.AbstractSolver"] = None,
     root_finder: Optional["optx.AbstractRootFinder"] = None,
-    diffeqsolve_kwargs: Optional[dict] = None,
+    frozen_kwargs: Optional[dict] = None,
 ):
     solver = solver or dfx.Dopri5()
     root_finder = root_finder or DEFAULT_ROOT_FINDER
-    diffeqsolve_kwargs = dict(diffeqsolve_kwargs or {})
-
+    diffeqsolve_kwargs = dict(frozen_kwargs)
+    cond_fn = thaw_tree(cond_fn)
+    
     flow = _as_flow(system)
     term = dfx.ODETerm(flow)
     event = dfx.Event(cond_fn, root_finder, direction=False)

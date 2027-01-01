@@ -3,9 +3,17 @@ API tests:
 - 2- or 3-level nested composite system
 - 
 
-prepare_graph: from a graph with edges, add on the vertexes
-the systems name
+Use wrapping as in integrate_traj_hybrid_jit for the other jitted routines
 
+Better design for jump functions:
+same shape as condition functions, activated conditionally with event_mask
+this could reduce generality for multiple condition
+
+Better (?) design for "last event time" dependent systems:
+just use an externally defined array that the jump function updates
+currently using the parameters dictionary
+
+Routing of params dictionary for change/update 
 
 EVERYWHERE GLOBALLY: Dtypes as macro/option
 

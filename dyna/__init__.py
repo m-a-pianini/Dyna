@@ -8,5 +8,5 @@ from . import lyapunov
 
 __all__ = ["dynsys", "flows", "maps", "analysis", "integrators", "lyapunov"]
 
-__version__ = "0.6.2"
+__version__ = "0.6.5"
 magic_number = 42

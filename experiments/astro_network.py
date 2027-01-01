@@ -96,8 +96,7 @@ def glutammate_synapse(name="", suffix="", pars=None):
 
 
 def astro_network_spike(voltage_indices, aux_indices, syn_glut_indices, ca_indices, astro_dict,
-                        v_reset, aux_inc, syn_inc, v_threshold=30.0, ca_threshold=0.15,
-                        synapse_step_fn=None):
+                        v_reset, aux_inc, syn_inc, v_threshold=30.0, ca_threshold=0.15):
 
     # Voltage spike conditions
     voltage_indices_arr = jnp.asarray(voltage_indices, dtype=int)
@@ -117,23 +116,28 @@ def astro_network_spike(voltage_indices, aux_indices, syn_glut_indices, ca_indic
     def jump_fn(ts, y, args, event_mask):
         v = y[voltage_indices_arr]
         v_margins = v_threshold_arr - v
-        # This prevents in principle simultaneous events
-        # One can enable them by eliminating the second condition
-        v_spiked = jnp.logical_and(v_margins == jnp.min(v_margins), event_mask["voltage"])
 
-        # NOTE: this works only until voltage, aux and synapse variables are aligned
+        v_cond, ca_cond = event_mask["voltage"], event_mask["calcium"]
+
+        # NOTE: a better way to do this would be to just use an event mask entry
+        # For every voltage index and use it directly as a mask
+        v_spiked = jnp.logical_and(v_margins == jnp.min(v_margins), v_cond)
+
+        # NOTE: this works only if voltage, aux and synapse variables are aligned
+        # And also with compatible shape
         y = y.at[voltage_indices_arr].set(jnp.where(v_spiked, v_reset_arr, v))
         y = y.at[aux_indices_arr].add(jnp.where(v_spiked, aux_inc_arr, 0.0))
         y = y.at[glut_indices_arr].add(jnp.where(v_spiked, syn_inc_arr, 0.0))
 
         # Astrocyte parameters update
         params = dict(args)
-        for flag, per_neuron in zip(event_mask["calcium"], astro_dict.values()):
-            for post, idx in per_neuron.items():
-                p = params[post]
+        neruon_ensembles = astro_dict.values()
+        for flag, neuron in zip(ca_cond, neruon_ensembles):
+            for post, idx in neuron.items():
+                p = params[post]["neuron"]
                 old = p["last_mod_t"]
-                new = old.at[idx].set(jnp.where(flag, ts, old[idx]))
-                params[post] = {**p, "last_mod_t": new}
+                new = old.at[idx].set(jnp.where(flag, ts[-1], old[idx]))
+                params[post]["neuron"] = {**p, "last_mod_t": new}
 
         return y, params
     return jump_fn
@@ -144,15 +148,33 @@ if __name__ == "__main__":
     import graph_tool as gt
     import jax.numpy as jnp
     import diffrax as dfx
+    import optimistix as optx
     import matplotlib.pyplot as plt
     from dyna.integrators import integrate_traj_hybrid_jit
 
-    ROOT_FINDER = dfx.VeryChord(rtol=3e-2, atol=1e-1)
-    SOLVER = dfx.Kvaerno4(root_finder=ROOT_FINDER, root_find_max_steps=10)
+    # Numerical integration parameters
+
+    ROOT_FINDER = optx.Newton(rtol=1e-4, atol=1e-5, norm=optx.rms_norm, cauchy_termination=False)
+    SOLVER = dfx.Dopri5()
+    STEPSIZE_CONTROLLER = dfx.PIDController(rtol=1e-3, atol=1e-5)
     STEPS = 450000
-    BASE_NAME = "izh_neu"
+
+    # Namings
+    NEUR_BASE_NAME = "neuron"
+    SYNAPSE_BASE_NAME = "synapse"
+    ASSEMBLED_NEURON_NAME = "izh_neu_syn"
+    NETWORK_NAME = "izh_ecc_net"
+
+    # Model parameters
+
+    CA_THR = 0.15
+    V_THR = 30
 
     # TEST 5: network
+
+    def Iext(x, u, p: dict, t):
+        Iout = jnp.where(t > p["t_1"], p["I_1"], 0.0)
+        return Iout
 
     def gordleeva_synapse(x, u, p, t):
         V = x[0]
@@ -177,8 +199,14 @@ if __name__ == "__main__":
     neur_g.add_edge(n1, n0)  # 1 -> 0
     # TODO: add glutammate to the neurons
 
+    NEURONS_WITH_INPUT = [0]
+
     def make_izh_neur(v, n):
         pars = {
+            "a": 0.02,
+            "b": 0.2,
+            "t_1": 120 if v in NEURONS_WITH_INPUT else 0,
+            "I_1": 10 if v in NEURONS_WITH_INPUT else 0,
             "w": jnp.full(n, 0.025),
             "k_pre": 0.2,
             "last_mod_t": jnp.full(n, -jnp.inf),
@@ -186,9 +214,9 @@ if __name__ == "__main__":
             "astro_mod": 2.0,
         }
         pars_syn = {"alpha_glu": 0.002}
-        neuron = izhikevich_neuron(synapse_fn=gordleeva_synapse, pars=pars, inputs=n)
-        synapse = glutammate_synapse(pars=pars_syn)
-        neu_syn = merge([neuron, synapse], f"izh_neu_syn_{int(v)}")
+        neuron = izhikevich_neuron(name=NEUR_BASE_NAME, ext_current_fn=Iext, synapse_fn=gordleeva_synapse, pars=pars, inputs=n)
+        synapse = glutammate_synapse(name=SYNAPSE_BASE_NAME, pars=pars_syn)
+        neu_syn = merge([neuron, synapse], ASSEMBLED_NEURON_NAME + f"_{int(v)}")
         return neu_syn
     
     neur_g = wire_omogeneous_systems(neur_g, make_izh_neur)
@@ -207,6 +235,7 @@ if __name__ == "__main__":
 
     def make_ullah_astro(v, n):
         pars = {
+            "a2": 1.0,
             "c0": 2.0,
             "c1": 0.185,
             "v1": 6.0,
@@ -269,17 +298,36 @@ if __name__ == "__main__":
             for pre in neurons_by_name[post].in_neighbors()
         ))
         astro_neur_connections += [
-            (pre, "glutammate_synapse." + GLUTAMMATE_VAR, astro_name, f"{GLUTAMMATE_VAR}_{k}")
+            (pre, SYNAPSE_BASE_NAME + "." + GLUTAMMATE_VAR, astro_name, f"{GLUTAMMATE_VAR}_{k}")
             for k, pre in enumerate(pre_names)
         ]
 
     network = merge_graphs(neur_g, astro_g, astro_neur_connections)
-    izh_net = CompositeSystem("izh_ecc_net", neurons_sys + astrocytes_sys, network)
+    izh_net = CompositeSystem(NETWORK_NAME, neurons_sys + astrocytes_sys, network)
     print(izh_net)
+    print(izh_net.default_params)
 
     # Build the update function
 
-    # 1: Build the aligned dictionary
+    # 1: Build the aligned indices and dictionary
+
+    # Indices
+    def flat(d: dict):
+        return jnp.concatenate(list(d.values()))
+
+    # Using the same pattern assures alignment (order given by .state_vars)
+    # Only if every subsystem matching the pattern has all the below variables 
+    subsystems_search_pattern = "*" + ASSEMBLED_NEURON_NAME + "*"
+
+    v_indices = flat(izh_net.subsystem_state_idx(subsystems_search_pattern, VOLTAGE_VAR))
+    aux_indices = flat(izh_net.subsystem_state_idx(subsystems_search_pattern, AUX_VAR))
+    glut_indices = flat(izh_net.subsystem_state_idx(subsystems_search_pattern, GLUTAMMATE_VAR))
+
+    print(v_indices)
+    print(aux_indices)
+    print(glut_indices)
+
+    # Final structure {astro0: {neuron0: wired_slices, neuron1: wired_slices, ...}, ...}
     astro_update_dict = {}
     for (astro, neurons) in astro_neur_ebsemble.items():
         input_neur_idx = {}
@@ -290,6 +338,7 @@ if __name__ == "__main__":
         astro_update_dict.update({astro: input_neur_idx})
 
     ca_indices = jnp.array([izh_net.state_slice(f"{a}.{CA_VAR}")[0] for a in astro_update_dict], dtype=int)
+    print(ca_indices)
 
     # 2: build the condition functions
     # This one needs to differentiate between all of calcium indexes
@@ -309,10 +358,18 @@ if __name__ == "__main__":
 
         return cond_fn
 
+    # Dictionaries are unhashable, so not jit compilable as static arguments
     cond_fn = {
-        "voltage": voltage_cond,
-        "calcium": [make_ca_cond(int(i), ca_threshold) for i in ca_indices],
+        "voltage": voltage_cond(v_indices, V_THR),
+        "calcium": [make_ca_cond(int(i), CA_THR) for i in ca_indices],
     }
+
+    # Tuples are
+    # conds = (voltage_cond(v_indices, V_THR), tuple([make_ca_cond(int(i), CA_THR) for i in ca_indices]))
+
+    # We can now design and call the function that will make the jumps/updates
+    net_jump_fn = astro_network_spike(v_indices, aux_indices, glut_indices, ca_indices, astro_update_dict,
+                                      -50.0, 2.0, 0.1)
 
     # Requirements: the current Jglu is activated only if
     # More than F% of the neurons connected to the astrocyte fired
@@ -324,3 +381,17 @@ if __name__ == "__main__":
     # But then the network is "free" so long as we 
     # do the wiring in a reasonable manner
     # God was I wrong
+
+    ys, ts, n_events, event_times, _, _ = integrate_traj_hybrid_jit(izh_net, cond_fn, net_jump_fn,
+    y0=jnp.array([-80, -10.0, 0, -80, -10.0, 0, 0.1, 0.1, 0.1]),
+    args=izh_net.default_params,
+    t0=0,
+    t1=355,
+    n_intervals=STEPS,
+    solver=SOLVER,
+    root_finder=ROOT_FINDER,
+    stepsize_controller=STEPSIZE_CONTROLLER)
+
+    for y in ys.transpose():
+        plt.plot(ts, y)
+    plt.show()
